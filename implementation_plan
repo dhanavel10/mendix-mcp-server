@@ -1,0 +1,574 @@
+# Mendix MCP Server — Full Implementation Plan
+
+> **No Anthropic API key needed.**
+> Claude Code is the AI brain. It connects directly to your MCP server over HTTP,
+> reads the tool list, and calls tools on its own. The server is pure Node.js + Mendix SDKs.
+
+---
+
+## How it works (one sentence)
+
+```
+Claude Code  →  POST http://localhost:3001/mcp  →  Your MCP server  →  Mendix Model SDK / Platform API
+```
+
+Claude Code never calls Anthropic's API from your server. It already *is* Claude.
+
+---
+
+## Prerequisites
+
+| What | Where to get it |
+|---|---|
+| Node.js ≥ 18 | https://nodejs.org |
+| Mendix Personal Access Token (PAT) | sprintr.home.mendix.com → Profile → API Keys |
+| Mendix Deploy API key | sprintr.home.mendix.com → Project → API Keys |
+| Claude Code installed | `npm install -g @anthropic-ai/claude-code` |
+| A Mendix app ID | URL of your app in the Mendix Portal |
+
+---
+
+## Project setup
+
+```bash
+mkdir mendix-mcp-server && cd mendix-mcp-server
+npm init -y
+npm install @modelcontextprotocol/sdk mendixplatformsdk mendixmodelsdk zod glob dotenv
+npm install -D typescript ts-node @types/node
+npx tsc --init
+```
+
+### `tsconfig.json` (replace generated content)
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "dist",
+    "rootDir": "src",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true
+  },
+  "include": ["src"]
+}
+```
+
+### `.env`
+
+```bash
+MENDIX_PAT=your_personal_access_token
+MENDIX_USERNAME=your@email.com
+MENDIX_API_KEY=your_deploy_api_key
+MENDIX_RUNTIME_TOKEN=your_runtime_token   # for oql_read against live runtime
+PORT=3001
+```
+
+---
+
+## File structure
+
+```
+mendix-mcp-server/
+├── src/
+│   ├── server.ts                   ← HTTP server + registers all tools
+│   ├── mendix-client.ts            ← shared getWorkingCopy() helper
+│   └── tools/
+│       ├── filesystem.ts           ← glob, read_file, write_file, web_fetch, read_skill
+│       ├── knowledge.ts            ← search_mendix_knowledge_base
+│       ├── ped.ts                  ← ped_read_document, ped_get_schema, ped_create_document,
+│       │                              ped_create_module, ped_update_document, ped_check_errors,
+│       │                              ped_find_document, ped_list_folder
+│       ├── oql.ts                  ← oql_generate (local logic, no API key), oql_read
+│       ├── pages.ts                ← all page_* tools
+│       ├── flows.ts                ← all flow_* tools
+│       ├── domain.ts               ← all entity_* and association_* tools
+│       ├── security.ts             ← all security_* tools
+│       ├── navigation.ts           ← all navigation_* tools
+│       ├── rest.ts                 ← all rest_* tools
+│       ├── enums.ts                ← enum_*, constant_*, snippet_* tools
+│       └── deployment.ts           ← project_deploy, project_commit, project_create_branch,
+│                                      project_get_revisions, project_export_mpk, project_get_settings
+├── .env
+├── package.json
+└── tsconfig.json
+```
+
+---
+
+## `src/mendix-client.ts` — shared helper
+
+```typescript
+import { MendixPlatformClient } from "mendixplatformsdk";
+
+export const mendix = new MendixPlatformClient({
+  personalAccessToken: process.env.MENDIX_PAT!,
+});
+
+export async function getWorkingCopy(appId: string) {
+  const app = await mendix.getApp(appId);
+  return app.createTemporaryWorkingCopy("main");
+}
+
+export async function commitWC(
+  wc: Awaited<ReturnType<typeof getWorkingCopy>>,
+  message: string
+) {
+  const model = await wc.openModel();
+  await model.flushChanges();
+  await wc.commitToRepository("main", { commitMessage: message });
+}
+
+export function ok(msg: string) {
+  return { content: [{ type: "text" as const, text: msg }] };
+}
+export function json(data: unknown) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+}
+```
+
+---
+
+## `src/server.ts` — entry point
+
+```typescript
+import "dotenv/config";
+import http from "http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+
+import { registerFilesystemTools } from "./tools/filesystem.js";
+import { registerKnowledgeTools }  from "./tools/knowledge.js";
+import { registerPedTools }        from "./tools/ped.js";
+import { registerOqlTools }        from "./tools/oql.js";
+import { registerPageTools }       from "./tools/pages.js";
+import { registerFlowTools }       from "./tools/flows.js";
+import { registerDomainTools }     from "./tools/domain.js";
+import { registerSecurityTools }   from "./tools/security.js";
+import { registerNavigationTools } from "./tools/navigation.js";
+import { registerRestTools }       from "./tools/rest.js";
+import { registerEnumTools }       from "./tools/enums.js";
+import { registerDeploymentTools } from "./tools/deployment.js";
+
+const server = new McpServer({ name: "mendix-studio", version: "2.0.0" });
+
+registerFilesystemTools(server);
+registerKnowledgeTools(server);
+registerPedTools(server);
+registerOqlTools(server);
+registerPageTools(server);
+registerFlowTools(server);
+registerDomainTools(server);
+registerSecurityTools(server);
+registerNavigationTools(server);
+registerRestTools(server);
+registerEnumTools(server);
+registerDeploymentTools(server);
+
+const PORT = parseInt(process.env.PORT ?? "3001");
+const transport = new StreamableHTTPServerTransport({ path: "/mcp" });
+await server.connect(transport);
+
+http.createServer((req, res) => transport.handleRequest(req, res)).listen(PORT, () => {
+  console.log(`Mendix MCP → http://localhost:${PORT}/mcp`);
+});
+```
+
+---
+
+## Complete tool list (63 tools across 12 files)
+
+Each section below shows the tool name, its input schema, and what Mendix SDK call it maps to.
+
+---
+
+### `src/tools/filesystem.ts` — 5 tools
+
+```typescript
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import * as fs from "fs/promises";
+import * as path from "path";
+import { glob as globFn } from "glob";
+
+export function registerFilesystemTools(server: McpServer) {
+
+  // 1. glob
+  server.tool("glob", "Find files matching a glob pattern", {
+    pattern: z.string(),
+    cwd: z.string().optional().default("."),
+  }, async ({ pattern, cwd }) => {
+    const files = await globFn(pattern, { cwd, absolute: true });
+    return { content: [{ type: "text", text: JSON.stringify(files, null, 2) }] };
+  });
+
+  // 2. read_file
+  server.tool("read_file", "Read a file's contents", {
+    file_path: z.string(),
+  }, async ({ file_path }) => {
+    const content = await fs.readFile(file_path, "utf-8");
+    return { content: [{ type: "text", text: content }] };
+  });
+
+  // 3. write_file
+  server.tool("write_file", "Write or overwrite a file", {
+    file_path: z.string(),
+    content: z.string(),
+    create_dirs: z.boolean().optional().default(true),
+  }, async ({ file_path, content, create_dirs }) => {
+    if (create_dirs) await fs.mkdir(path.dirname(file_path), { recursive: true });
+    await fs.writeFile(file_path, content, "utf-8");
+    return { content: [{ type: "text", text: `Written: ${file_path}` }] };
+  });
+
+  // 4. read_skill
+  server.tool("read_skill", "Read a skill/snippet from the skills library", {
+    skill_name: z.string(),
+    skills_dir: z.string().optional().default("./skills"),
+  }, async ({ skill_name, skills_dir }) => {
+    const p = path.join(skills_dir, `${skill_name}.md`);
+    const content = await fs.readFile(p, "utf-8");
+    return { content: [{ type: "text", text: content }] };
+  });
+
+  // 5. web_fetch
+  server.tool("web_fetch", "Fetch content from a URL", {
+    url: z.string().url(),
+    method: z.enum(["GET","POST"]).optional().default("GET"),
+    body: z.string().optional(),
+    headers: z.record(z.string()).optional(),
+  }, async ({ url, method, body, headers }) => {
+    const res = await fetch(url, { method, body, headers });
+    const text = await res.text();
+    return { content: [{ type: "text", text: text }] };
+  });
+}
+```
+
+---
+
+### `src/tools/knowledge.ts` — 1 tool
+
+```typescript
+// 6. search_mendix_knowledge_base
+server.tool("search_mendix_knowledge_base",
+  "Search Mendix documentation and knowledge base",
+  {
+    query: z.string(),
+    max_results: z.number().optional().default(5),
+  },
+  async ({ query, max_results }) => {
+    // Searches docs.mendix.com — no API key needed
+    const url = `https://docs.mendix.com/search/?q=${encodeURIComponent(query)}&limit=${max_results}`;
+    const res = await fetch(url, { headers: { "Accept": "application/json" } });
+    const text = await res.text();
+    return { content: [{ type: "text", text: text }] };
+  }
+);
+```
+
+---
+
+### `src/tools/ped.ts` — 8 tools
+
+Uses `mendixplatformsdk` + `mendixmodelsdk`.
+
+```
+Tool name                 | Input fields                                               | SDK call
+--------------------------|------------------------------------------------------------|--------------------------
+ped_read_document         | app_id, module_name, document_name, document_type          | model.allDocuments().find() → load() → toJSON()
+ped_get_schema            | document_type                                              | metamodel schema for that type
+ped_create_document       | app_id, module_name, document_name, document_type          | pages.Page.createIn() / microflows.Microflow.createIn() etc.
+ped_create_module         | app_id, module_name                                        | projects.Module.createIn(model.allProjects()[0].modules)
+ped_update_document       | app_id, module_name, document_name, updates (key-value)    | doc.load() → Object.assign(doc, updates) → flush+commit
+ped_check_errors          | app_id                                                     | model.getConsistencyErrors()
+ped_find_document         | app_id, query?, module_name?, document_type?               | model.allDocuments().filter()
+ped_list_folder           | app_id, module_name, folder_path?                          | model.allDocuments().filter(by module)
+```
+
+---
+
+### `src/tools/oql.ts` — 2 tools
+
+> **No API key needed.** `oql_generate` builds OQL from a schema description using local
+> string templating. `oql_read` calls the live Mendix runtime REST endpoint.
+
+```
+Tool name       | Input fields                                   | What it does
+----------------|------------------------------------------------|-------------------------------------------
+oql_generate    | entity_name, attributes[], where_clause?,      | Constructs OQL string locally:
+                | order_by?, limit?                              | SELECT [attrs] FROM [entity] WHERE ...
+oql_read        | oql, app_url, offset?, limit?                  | POST to runtime /odata endpoint with
+                |                                                | MENDIX_RUNTIME_TOKEN auth header
+```
+
+`oql_generate` implementation (no API key):
+
+```typescript
+server.tool("oql_generate", "Generate a Mendix OQL query from parameters", {
+  entity_path:  z.string().describe("e.g. MyModule.Customer"),
+  attributes:   z.array(z.string()).optional().describe("List of attribute names; omit for SELECT *"),
+  where_clause: z.string().optional().describe("e.g. \"[Active = true]\""),
+  order_by:     z.string().optional(),
+  limit:        z.number().optional(),
+}, async ({ entity_path, attributes, where_clause, order_by, limit }) => {
+  const attrs  = attributes?.length ? attributes.join(", ") : "*";
+  let oql = `SELECT ${attrs} FROM ${entity_path}`;
+  if (where_clause) oql += ` WHERE ${where_clause}`;
+  if (order_by)     oql += ` ORDER BY ${order_by}`;
+  if (limit)        oql += ` LIMIT ${limit}`;
+  return { content: [{ type: "text", text: oql }] };
+});
+```
+
+---
+
+### `src/tools/pages.ts` — 9 tools
+
+```
+Tool name                      | Input fields                                                        | SDK call
+-------------------------------|---------------------------------------------------------------------|---------------------------------
+page_add_widget                | app_id, module_name, page_name, widget_type, container_id?, pos?    | pages.[WidgetType].createIn(container.widgets)
+page_remove_widget             | app_id, module_name, page_name, widget_id                           | widget.delete()
+page_set_widget_property       | app_id, module_name, page_name, widget_id, property, value          | widget[property] = value
+page_move_widget               | app_id, module_name, page_name, widget_id, new_container_id, pos    | detach + re-createIn new container
+page_set_data_source           | app_id, module_name, page_name, widget_id, entity_path, source_type | widget.dataSource = new DatabaseSource / MicroflowSource
+page_set_conditional_visibility| app_id, module_name, page_name, widget_id, expression               | widget.conditionalVisibilitySettings.expression = expr
+page_set_layout                | app_id, module_name, page_name, layout_name                         | page.layoutCall.layout = model.allLayouts().find(...)
+page_add_listview              | app_id, module_name, page_name, entity_path, container_id?          | pages.ListView.createIn() + set dataSource
+page_add_datagrid              | app_id, module_name, page_name, entity_path, columns[]              | pages.DataGrid.createIn() + add DataGridColumn per attr
+page_set_class                 | app_id, module_name, page_name, widget_id, css_class                | widget.class = css_class
+page_duplicate                 | app_id, module_name, page_name, new_page_name                       | deep-copy page document, rename
+page_set_navigation_target     | app_id, module_name, page_name, widget_id, target_page              | button.action = pages.PageClientAction with pageSettings
+```
+
+---
+
+### `src/tools/flows.ts` — 11 tools
+
+```
+Tool name                | Input fields                                                           | SDK call
+-------------------------|------------------------------------------------------------------------|---------------------------------
+flow_add_activity        | app_id, module_name, flow_name, activity_type, position{x,y}           | microflows.ActionActivity.createIn(mf.objectCollection)
+flow_add_decision        | app_id, module_name, flow_name, expression, position{x,y}              | microflows.ExclusiveSplit.createIn(mf.objectCollection)
+flow_connect_activities  | app_id, module_name, flow_name, from_id, to_id, condition?             | microflows.SequenceFlow.createIn(mf.flows), set origin+destination
+flow_configure_activity  | app_id, module_name, flow_name, activity_id, config (key-value)        | activity.load() → set action properties
+flow_add_variable        | app_id, module_name, flow_name, var_name, var_type, initial_value?     | microflows.CreateVariableAction in ActionActivity
+flow_add_retrieve        | app_id, module_name, flow_name, entity_path, xpath?, range?, position  | microflows.RetrieveAction, source=From Database
+flow_add_commit          | app_id, module_name, flow_name, variable_name, position                | microflows.CommitAction, set commitVariableName
+flow_add_loop            | app_id, module_name, flow_name, iterator_name, list_var, position      | microflows.LoopedActivity.createIn(mf.objectCollection)
+flow_add_error_handler   | app_id, module_name, flow_name, activity_id, handler_type              | Set errorHandlingType on ActionActivity
+flow_call_microflow      | app_id, module_name, flow_name, target_mf, param_mapping, position     | microflows.MicroflowCallAction
+flow_call_rest_service   | app_id, module_name, flow_name, service_name, operation_name, position | microflows.CallRestAction
+flow_get_activities      | app_id, module_name, flow_name                                         | mf.objectCollection.objects → map to {id, type, position}
+flow_run_microflow       | app_id, module_name, flow_name, params?                                | Mendix Runtime API: POST /rest/runtime/v1/microflows/run
+```
+
+**Supported `activity_type` values for `flow_add_activity`:**
+
+```
+CreateObject   ChangeObject   DeleteObject   RetrieveObjects  CommitObject
+RollbackObject CastObject     CreateVariable ChangeVariable
+CallMicroflow  CallNanoflow   CallRestService CallWebService
+ShowPage       CloseForm      ShowMessage    GenerateDocument
+LogMessage     JavaAction     AggregateList  ChangeList
+```
+
+---
+
+### `src/tools/domain.ts` — 10 tools
+
+```
+Tool name                  | Input fields                                                              | SDK call
+---------------------------|---------------------------------------------------------------------------|------------------------------------------
+entity_create              | app_id, module_name, entity_name, persistent?, generalization?            | domainmodels.Entity.createIn(dm)
+entity_add_attribute       | app_id, module_name, entity_name, attr_name, attr_type, default?, required?| domainmodels.Attribute.createIn(entity.attributes) + type object
+entity_update_attribute    | app_id, module_name, entity_name, attr_name, updates                      | attr.load() → apply updates
+entity_delete_attribute    | app_id, module_name, entity_name, attr_name                               | attr.delete()
+entity_list_attributes     | app_id, module_name, entity_name                                          | entity.attributes → map to {name, type}
+entity_set_access_rules    | app_id, module_name, entity_name, role_name, create, read, write, delete, xpath? | domainmodels.AccessRule.createIn(entity.accessRules)
+entity_copy                | app_id, module_name, source_entity, new_entity_name                       | deep-copy entity + attributes
+entity_delete              | app_id, module_name, entity_name                                          | entity.delete()
+association_create         | app_id, module_name, parent_entity, child_entity, assoc_name, type, owner?, on_delete? | domainmodels.Association.createIn(dm)
+association_set_properties | app_id, module_name, assoc_name, updates                                  | assoc.load() → apply updates
+domain_model_export        | app_id, module_name                                                       | Return all entities + associations as JSON
+```
+
+**Supported `attr_type` values:**
+
+```
+String  Integer  Long  Decimal  Boolean  DateTime  Enum  AutoNumber  Binary  HashString
+```
+
+---
+
+### `src/tools/security.ts` — 6 tools
+
+```
+Tool name                     | Input fields                                                    | SDK call
+------------------------------|--------------------------------------------------------------- --|------------------------------------------
+security_create_userrole      | app_id, role_name, description?                                 | security.UserRole.createIn(projectSecurity)
+security_list_roles           | app_id                                                          | model.allProjectSecurities()[0].userRoles
+security_set_page_access      | app_id, module_name, page_name, allowed_roles[]                 | moduleRole access rules on page document
+security_set_microflow_access | app_id, module_name, flow_name, allowed_roles[]                 | microflow.allowedRoles
+security_set_entity_access    | app_id, module_name, entity_name, role_name, create, read, write, delete, xpath? | domainmodels.AccessRule
+security_get_access_summary   | app_id, module_name                                             | Aggregate all access rules → JSON report
+```
+
+---
+
+### `src/tools/navigation.ts` — 5 tools
+
+```
+Tool name                    | Input fields                                                  | SDK call
+-----------------------------|---------------------------------------------------------------|------------------------------------------
+navigation_get_menu          | app_id, profile?                                              | navigation profiles → mainMenu → items
+navigation_add_menu_item     | app_id, caption, target_page, icon?, required_roles?, parent? | navigation.MenuItem.createIn(menu.items)
+navigation_remove_menu_item  | app_id, item_id                                               | item.delete()
+navigation_reorder_items     | app_id, item_ids_ordered[]                                    | Reorder items array
+navigation_set_home_page     | app_id, module_name, page_name, profile?                      | navProfile.homePage = pageRef
+```
+
+---
+
+### `src/tools/rest.ts` — 7 tools
+
+```
+Tool name                       | Input fields                                                        | SDK call
+--------------------------------|---------------------------------------------------------------------|-------------------------------------------
+rest_create_consumed_service    | app_id, module_name, service_name, base_url, auth_type?             | rest.ConsumedRestService.createIn(mod.documents)
+rest_add_operation              | app_id, module_name, service_name, op_name, method, path, mf_name   | rest.ConsumedRestOperation.createIn(service.operations)
+rest_create_published_service   | app_id, module_name, service_name, base_path, version?              | rest.PublishedRestService.createIn(mod.documents)
+rest_add_published_resource     | app_id, module_name, service_name, resource_name, entity_path       | rest.PublishedRestResource + CRUD operations
+rest_import_openapi             | app_id, module_name, spec_url?, spec_json?                          | Fetch spec → parse → create service + operations
+rest_list_services              | app_id                                                              | model.allConsumedRestServices() + allPublishedRestServices()
+rest_set_mapping                | app_id, module_name, service_name, op_name, mapping_config          | Set request/response mapping on operation
+rest_test_operation             | app_url, service_name, op_name, params?                             | Call live runtime endpoint, return response
+```
+
+---
+
+### `src/tools/enums.ts` — 6 tools
+
+```
+Tool name              | Input fields                                               | SDK call
+-----------------------|------------------------------------------------------------|------------------------------------------
+enum_add_value         | app_id, module_name, enum_name, value_name, caption?       | enumerations.EnumerationValue.createIn(enum.values)
+enum_update_value      | app_id, module_name, enum_name, value_name, updates        | value.load() → apply updates
+enum_list_values       | app_id, module_name, enum_name                             | model.allEnumerations().find() → .values
+constant_create        | app_id, module_name, const_name, value_type, default_value | constants.Constant.createIn(mod.documents)
+constant_set_value     | app_id, module_name, const_name, value                     | constant.load() → constant.defaultValue = value
+snippet_create         | app_id, module_name, snippet_name, widgets[]?              | pages.Snippet.createIn(mod.documents)
+snippet_add_to_page    | app_id, module_name, page_name, snippet_name, container_id | pages.SnippetCallWidget.createIn(container.widgets)
+```
+
+---
+
+### `src/tools/deployment.ts` — 7 tools
+
+```
+Tool name                | Input fields                                            | API used
+-------------------------|---------------------------------------------------------|------------------------------------------
+project_commit           | app_id, message, branch?                                | Model SDK wc.commitToRepository()
+project_create_branch    | app_id, branch_name, from_branch?                       | mendix.getApp(id).createBranch()
+project_get_revisions    | app_id, branch?, limit?                                 | Team Server API
+project_deploy           | app_id, environment, version?                           | POST deploy.mendix.com/api/v2/apps/{id}/deployments
+project_get_deploy_status| app_id, deployment_id                                   | GET deploy.mendix.com/api/v2/apps/{id}/deployments/{did}
+project_export_mpk       | app_id, output_path                                     | Model SDK → export .mpk file
+project_get_settings     | app_id                                                  | model.allProjectSettings()
+```
+
+`project_deploy` uses the Mendix Deploy API — needs `MENDIX_USERNAME` + `MENDIX_API_KEY` in `.env`, not an Anthropic key:
+
+```typescript
+server.tool("project_deploy", "Deploy the Mendix app to cloud", {
+  app_id:      z.string(),
+  environment: z.enum(["Sandbox","Test","Acceptance","Production"]).default("Sandbox"),
+  version:     z.string().optional(),
+}, async ({ app_id, environment }) => {
+  const res = await fetch(
+    `https://deploy.mendix.com/api/v2/apps/${app_id}/deployments/`,
+    {
+      method: "POST",
+      headers: {
+        "Mendix-Username": process.env.MENDIX_USERNAME!,
+        "Mendix-ApiKey":   process.env.MENDIX_API_KEY!,
+        "Content-Type":    "application/json",
+      },
+      body: JSON.stringify({ environment_mode: environment }),
+    }
+  );
+  return { content: [{ type: "text", text: JSON.stringify(await res.json(), null, 2) }] };
+});
+```
+
+---
+
+## Full tool count summary
+
+| File | Tools | Domain |
+|---|---|---|
+| filesystem.ts | 5 | File I/O |
+| knowledge.ts | 1 | Docs search |
+| ped.ts | 8 | Project model read/write |
+| oql.ts | 2 | Query language |
+| pages.ts | 12 | Page & widget building |
+| flows.ts | 11 | Microflow & nanoflow logic |
+| domain.ts | 11 | Entities & associations |
+| security.ts | 6 | Roles & access rules |
+| navigation.ts | 5 | Navigation menus |
+| rest.ts | 8 | REST service integration |
+| enums.ts | 7 | Enums, constants, snippets |
+| deployment.ts | 7 | Deploy, branch, export |
+| **Total** | **83** | **Full Mendix automation** |
+
+---
+
+## Start the server and connect
+
+```bash
+# 1. Start the MCP server
+npx ts-node src/server.ts
+# → Mendix MCP → http://localhost:3001/mcp
+
+# 2. Register with Claude Code (run once)
+claude mcp add mendix-studio --transport http http://localhost:3001/mcp
+
+# 3. Verify all tools are visible inside Claude Code
+/mcp
+```
+
+When you add a new tool: edit its tool file → add `registerXxxTools(server)` call in server.ts → restart the server. No need to re-run `claude mcp add`.
+
+---
+
+## Development workflow
+
+```bash
+# Run with auto-restart on file changes
+npm install -D nodemon
+npx nodemon --exec "ts-node src/server.ts" --ext ts
+```
+
+```bash
+# Test a tool directly without Claude Code
+curl -X POST http://localhost:3001/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"glob","arguments":{"pattern":"**/*.ts"}}}'
+```
+
+---
+
+## What you need from Mendix (not Anthropic)
+
+| Credential | Used by | Where to get |
+|---|---|---|
+| `MENDIX_PAT` | All model SDK tools (ped_*, entity_*, flow_*, etc.) | sprintr.home.mendix.com → Account → API Keys |
+| `MENDIX_USERNAME` | project_deploy | Your Mendix login email |
+| `MENDIX_API_KEY` | project_deploy, project_get_deploy_status | sprintr.home.mendix.com → Project → API Keys |
+| `MENDIX_RUNTIME_TOKEN` | oql_read | App runtime → Access Management |
+
+**No Anthropic API key is needed anywhere in this server.**
+Claude Code handles all AI reasoning. Your MCP server is purely a bridge to Mendix.

@@ -1,0 +1,30 @@
+{
+  "name": "mendix-mcp-server",
+  "version": "1.0.0",
+  "description": "MCP server exposing Mendix Model SDK / Platform API as tools for Claude Code",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "node --loader ts-node/esm src/server.ts",
+    "watch": "nodemon --exec \"node --loader ts-node/esm src/server.ts\" --ext ts",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "dotenv": "^17.4.2",
+    "glob": "^13.0.6",
+    "mendixmodelsdk": "^4.113.0",
+    "mendixplatformsdk": "^5.2.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^6.0.3"
+  }
+}

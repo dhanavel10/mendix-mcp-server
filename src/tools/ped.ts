@@ -1,271 +1,167 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { pages, microflows, enumerations, projects, type IModel } from "mendixmodelsdk";
-import { commitWC, findDocument, findModule, getModel, getWorkingCopy, json, ok, safe } from "../mendix-client.js";
+import { callStudioProTool, safe } from "../mendix-client.js";
 
-const CREATABLE_TYPES = ["Page", "Microflow", "Nanoflow", "Enumeration", "Snippet"] as const;
-type CreatableType = (typeof CREATABLE_TYPES)[number];
-
-/** Creates a new, empty document of `documentType` directly inside `module` (which implements IFolderBase). */
-function createDocumentInModule(model: IModel, module: projects.IModule, documentType: CreatableType, name: string) {
-  switch (documentType) {
-    case "Page": {
-      const page = pages.Page.createIn(module);
-      page.name = name;
-      const layoutCall = pages.LayoutCall.createInPageUnderLayoutCall(page);
-      const layout = model.allLayouts()[0];
-      if (layout) layoutCall.layout = layout;
-      return page;
-    }
-    case "Microflow": {
-      const mf = microflows.Microflow.createIn(module);
-      mf.name = name;
-      return mf;
-    }
-    case "Nanoflow": {
-      const nf = microflows.Nanoflow.createIn(module);
-      nf.name = name;
-      return nf;
-    }
-    case "Enumeration": {
-      const en = enumerations.Enumeration.createIn(module);
-      en.name = name;
-      return en;
-    }
-    case "Snippet": {
-      const sn = pages.Snippet.createIn(module);
-      sn.name = name;
-      return sn;
-    }
-  }
-}
-
-// Curated summary of the most commonly used SDK classes per document type.
-// The Mendix Model SDK does not expose runtime schema introspection, so this
-// reflects the .d.ts shipped with mendixmodelsdk rather than a live query.
-const SCHEMA_INFO: Record<string, { sdkClass: string; container: string; commonProperties: string[] }> = {
-  Page: {
-    sdkClass: "pages.Page",
-    container: "projects.IFolderBase (a Module)",
-    commonProperties: ["name", "layoutCall", "allowedRoles", "title", "parameters"],
-  },
-  Microflow: {
-    sdkClass: "microflows.Microflow",
-    container: "projects.IFolderBase (a Module)",
-    commonProperties: ["name", "objectCollection", "microflowParameters", "allowedRoles"],
-  },
-  Nanoflow: {
-    sdkClass: "microflows.Nanoflow",
-    container: "projects.IFolderBase (a Module)",
-    commonProperties: ["name", "objectCollection", "nanoflowParameters"],
-  },
-  Enumeration: {
-    sdkClass: "enumerations.Enumeration",
-    container: "projects.IFolderBase (a Module)",
-    commonProperties: ["name", "values"],
-  },
-  Snippet: {
-    sdkClass: "pages.Snippet",
-    container: "projects.IFolderBase (a Module)",
-    commonProperties: ["name", "widgets", "entity"],
-  },
-  Entity: {
-    sdkClass: "domainmodels.Entity",
-    container: "domainmodels.IDomainModel (module.domainModel)",
-    commonProperties: ["name", "attributes", "location", "generalization"],
-  },
-  DomainModel: {
-    sdkClass: "domainmodels.DomainModel",
-    container: "one per module, at module.domainModel",
-    commonProperties: ["entities", "associations"],
-  },
-};
-
+/**
+ * PED (Progressive Element Discovery) tools.
+ *
+ * These are thin, faithful proxies of the generic document API that Studio Pro
+ * exposes on its local MCP endpoint. They adopt Studio Pro's own signatures
+ * (documentType / documentName / operations / JSON-pointer paths) so the full
+ * generic power of the local engine is available. No app_id: the target is
+ * whatever project Studio Pro currently has open.
+ */
 export function registerPedTools(server: McpServer) {
   server.registerTool(
     "ped_read_document",
     {
-      description: "Read a document's full JSON representation from a Mendix app model",
+      description:
+        "Read a Mendix document or nested elements at specified paths from the open project.\n" +
+        "- documentName: domain model = module name only (\"MyModule\"); others = fully qualified (\"MyModule.MyMicroflow\")\n" +
+        "- paths: JSON Pointer array ([\"/\"], [\"/entities/0\", \"/associations\"]); defaults to [\"/\"]\n" +
+        "- Each result is expanded one level; children are stubs — re-read child paths to expand further.",
       inputSchema: {
-        app_id: z.string(),
-        module_name: z.string(),
-        document_name: z.string(),
+        documentType: z
+          .string()
+          .describe('Full type name, e.g. "Microflows$Microflow", "Pages$Page", "DomainModels$DomainModel"'),
+        documentName: z.string().describe("Fully qualified document name (module name only for domain models)"),
+        paths: z.array(z.string()).optional().describe('JSON pointer paths, e.g. ["/entities/0", "/associations"]'),
       },
     },
-    safe(async ({ app_id, module_name, document_name }) => {
-      const model = await getModel(app_id);
-      const doc = findDocument(model, module_name, document_name);
-      const loaded = await doc.load();
-      return json(loaded.toJSON());
-    })
+    safe(async ({ documentType, documentName, paths }) =>
+      callStudioProTool("ped_read_document", { documentType, documentName, ...(paths ? { paths } : {}) })
+    )
   );
 
   server.registerTool(
     "ped_get_schema",
     {
-      description: "Get a summary of the SDK class and common properties for a given document type",
+      description:
+        "Get creation/update schemas for one or more element types (mandatory before creating/adding). " +
+        "elementTypes are exact $Type values, e.g. [\"DomainModels$Entity\", \"Microflows$ShowMessageAction\"]. " +
+        "Fetch everything needed in a single call to reduce round-trips.",
       inputSchema: {
-        document_type: z.enum(["Page", "Microflow", "Nanoflow", "Enumeration", "Snippet", "Entity", "DomainModel"]),
+        elementTypes: z.array(z.string()).min(1),
       },
     },
-    safe(async ({ document_type }) => {
-      const info = SCHEMA_INFO[document_type];
-      if (!info) throw new Error(`No schema info for document type "${document_type}"`);
-      return json(info);
-    })
+    safe(async ({ elementTypes }) => callStudioProTool("ped_get_schema", { elementTypes }))
   );
 
   server.registerTool(
-    "ped_create_document",
+    "ped_find_document",
     {
-      description: "Create a new document (Page, Microflow, Nanoflow, Enumeration or Snippet) in a module",
+      description:
+        "Find documents by module and type (use before creating, to avoid duplicates). " +
+        "Returns { foundDocuments: [{ qualifiedName, folderPath }] }. " +
+        "Do NOT use 'DomainModels$DomainModel' — it always exists as a nameless document in a module.",
       inputSchema: {
-        app_id: z.string(),
-        module_name: z.string(),
-        document_name: z.string(),
-        document_type: z.enum(CREATABLE_TYPES),
+        moduleName: z.string(),
+        documentType: z.string().describe('Full type name, e.g. "Microflows$Microflow", "Pages$Page"'),
       },
     },
-    safe(async ({ app_id, module_name, document_name, document_type }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const module = findModule(model, module_name);
-      const doc = createDocumentInModule(model, module, document_type, document_name);
-      await commitWC(wc, model, `Create ${document_type} "${document_name}" in ${module_name}`);
-      return ok(`Created ${document_type} "${document_name}" in module "${module_name}" (id: ${doc.id})`);
-    })
+    safe(async ({ moduleName, documentType }) =>
+      callStudioProTool("ped_find_document", { moduleName, documentType })
+    )
+  );
+
+  server.registerTool(
+    "ped_list_folder",
+    {
+      description:
+        "List the immediate contents (documents + subfolders) of a module or a folder within it. " +
+        "Only immediate children are returned — call again with a folder's path to go deeper.",
+      inputSchema: {
+        moduleName: z.string(),
+        folderPath: z.string().optional().describe('Folder within the module, e.g. "FolderA/SubFolderB"; omit for module root'),
+      },
+    },
+    safe(async ({ moduleName, folderPath }) =>
+      callStudioProTool("ped_list_folder", { moduleName, ...(folderPath ? { folderPath } : {}) })
+    )
   );
 
   server.registerTool(
     "ped_create_module",
     {
-      description: "Create a new module in a Mendix app",
+      description: "Create a new module in the open project. Do NOT create a module if one with the same name exists.",
       inputSchema: {
-        app_id: z.string(),
-        module_name: z.string(),
+        moduleName: z
+          .string()
+          .regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "Must start with a letter/underscore; letters, digits, underscores only"),
       },
     },
-    safe(async ({ app_id, module_name }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      if (model.allModules().some((m) => m.name === module_name)) {
-        throw new Error(`Module "${module_name}" already exists`);
-      }
-      const module = projects.Module.createIn(model.root);
-      module.name = module_name;
-      await commitWC(wc, model, `Create module "${module_name}"`);
-      return ok(`Created module "${module_name}" (id: ${module.id})`);
-    })
+    safe(async ({ moduleName }) => callStudioProTool("ped_create_module", { moduleName }))
+  );
+
+  server.registerTool(
+    "ped_create_document",
+    {
+      description:
+        "Create one or more documents in a single call. Never create domain models.\n" +
+        "- documents: array of { documentType, moduleName, documentName, documentContent, folderPath? }\n" +
+        "- Call ped_find_document first; if a match exists, do NOT create.\n" +
+        "- Get schemas (ped_get_schema) before creating; include $Type for nested $constructor/$element; NEVER include $ID.\n" +
+        "- Use $id(/path) for by-id references, e.g. \"owner\": \"$id(/entities/0)\".",
+      inputSchema: {
+        documents: z
+          .array(
+            z.object({
+              documentType: z.string(),
+              moduleName: z.string(),
+              documentName: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/),
+              documentContent: z.unknown(),
+              folderPath: z.string().optional(),
+            })
+          )
+          .min(1),
+      },
+    },
+    safe(async ({ documents }) => callStudioProTool("ped_create_document", { documents }))
   );
 
   server.registerTool(
     "ped_update_document",
     {
-      description: "Apply a set of property updates (key-value pairs) to an existing document",
+      description:
+        "Update an existing document with a set of set/add/remove operations, applied atomically.\n" +
+        "- documentName: fully qualified (domain models: module name only)\n" +
+        "- set: non-element, non-array properties only. add: append to arrays (path points at the array, no index). remove: by index.\n" +
+        "- Include $Type when adding elements; NEVER include $ID. Get the element schema before adding.\n" +
+        "- Order matters: add referenced elements before the elements that reference them.",
       inputSchema: {
-        app_id: z.string(),
-        module_name: z.string(),
-        document_name: z.string(),
-        updates: z.record(z.string(), z.unknown()),
+        documentType: z.string(),
+        documentName: z.string(),
+        operations: z
+          .array(
+            z.object({
+              path: z.string().describe("JSON pointer path to the property"),
+              operation: z.union([
+                z.object({ type: z.literal("set"), value: z.unknown() }),
+                z.object({ type: z.literal("add"), value: z.unknown(), index: z.number().optional() }),
+                z.object({ type: z.literal("remove"), index: z.number() }),
+              ]),
+            })
+          )
+          .min(1),
       },
     },
-    safe(async ({ app_id, module_name, document_name, updates }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const doc = findDocument(model, module_name, document_name);
-      const loaded = await doc.load();
-      // Documents vary widely by type, so updates are applied dynamically by property name.
-      for (const [key, value] of Object.entries(updates)) {
-        (loaded as unknown as Record<string, unknown>)[key] = value;
-      }
-      await commitWC(wc, model, `Update document "${document_name}" in ${module_name}`);
-      return ok(`Updated "${document_name}" with ${Object.keys(updates).length} propert${Object.keys(updates).length === 1 ? "y" : "ies"}`);
-    })
+    safe(async ({ documentType, documentName, operations }) =>
+      callStudioProTool("ped_update_document", { documentType, documentName, operations })
+    )
   );
 
   server.registerTool(
     "ped_check_errors",
     {
       description:
-        "Attempt to load every document in the app and report ones that fail to load. " +
-        "Note: the Model SDK does not expose Studio Pro's full consistency checker, so this is a best-effort structural check.",
+        "Run Studio Pro's consistency checker over the given documents (mandatory after final create/update). " +
+        'Returns "No errors found." when clean; otherwise lists the documents with errors.',
       inputSchema: {
-        app_id: z.string(),
+        documents: z
+          .array(z.object({ documentType: z.string(), documentName: z.string() }))
+          .min(1),
       },
     },
-    safe(async ({ app_id }) => {
-      const model = await getModel(app_id);
-      const failures: { document: string; module: string; error: string }[] = [];
-      for (const doc of model.allDocuments()) {
-        try {
-          await doc.load();
-        } catch (err) {
-          failures.push({
-            document: doc.name,
-            module: doc.containerAsModule?.name ?? "?",
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-      return json({ checkedDocuments: model.allDocuments().length, failures });
-    })
-  );
-
-  server.registerTool(
-    "ped_find_document",
-    {
-      description: "Search for documents by name substring, module, and/or structure type",
-      inputSchema: {
-        app_id: z.string(),
-        query: z.string().optional(),
-        module_name: z.string().optional(),
-        document_type: z.string().optional().describe('Structure type substring, e.g. "Pages$Page"'),
-      },
-    },
-    safe(async ({ app_id, query, module_name, document_type }) => {
-      const model = await getModel(app_id);
-      const results = model
-        .allDocuments()
-        .filter((d) => !module_name || d.containerAsModule?.name === module_name)
-        .filter((d) => !query || d.name.toLowerCase().includes(query.toLowerCase()))
-        .filter((d) => !document_type || d.structureTypeName.includes(document_type))
-        .map((d) => ({
-          name: d.name,
-          module: d.containerAsModule?.name,
-          type: d.structureTypeName,
-          id: d.id,
-        }));
-      return json(results);
-    })
-  );
-
-  server.registerTool(
-    "ped_list_folder",
-    {
-      description: "List all documents directly inside a module (optionally within a subfolder path)",
-      inputSchema: {
-        app_id: z.string(),
-        module_name: z.string(),
-        folder_path: z.string().optional().describe("Slash-separated subfolder path, e.g. \"Pages/Admin\""),
-      },
-    },
-    safe(async ({ app_id, module_name, folder_path }) => {
-      const model = await getModel(app_id);
-      const module = findModule(model, module_name);
-
-      let container: projects.IFolderBase = module;
-      if (folder_path) {
-        for (const segment of folder_path.split("/").filter(Boolean)) {
-          const next = container.folders.find((f) => f.name === segment);
-          if (!next) throw new Error(`Folder "${segment}" not found under "${module_name}/${folder_path}"`);
-          container = next;
-        }
-      }
-
-      return json({
-        folders: container.folders.map((f) => f.name),
-        documents: container.documents.map((d) => ({ name: d.name, type: d.structureTypeName, id: d.id })),
-      });
-    })
+    safe(async ({ documents }) => callStudioProTool("ped_check_errors", { documents }))
   );
 }

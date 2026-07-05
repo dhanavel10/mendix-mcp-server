@@ -1,152 +1,145 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { getModel, getWorkingCopy, commitWC, json, ok, safe, mendix } from "../mendix-client.js";
+import { execFile } from "child_process";
+import { promisify } from "util";
+import { callStudioProTool, ok, json, safe } from "../mendix-client.js";
 
-function deployHeaders() {
-  const username = process.env.MENDIX_USERNAME;
-  const apiKey = process.env.MENDIX_API_KEY;
-  if (!username || !apiKey) {
-    throw new Error("MENDIX_USERNAME and MENDIX_API_KEY must be set in the environment for deploy operations");
+const execFileAsync = promisify(execFile);
+
+// ---------------------------------------------------------------------------
+// Deployment / project tools (local).
+//
+// The Mendix project on disk is a Git repository, so commit / branch / revisions
+// are reinterpreted as LOCAL git operations (pass the project's folder as project_path).
+// Cloud operations (deploy to an environment, deploy status) and .mpk export / project
+// settings are not available through the local API and report so.
+// ---------------------------------------------------------------------------
+
+/** Runs a git command in the given repo directory and returns stdout. */
+async function git(cwd: string, args: string[]): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer: 10 * 1024 * 1024 });
+    return stdout.trim();
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    throw new Error(`git ${args.join(" ")} failed: ${(e.stderr || e.message || "").trim()}`);
   }
-  return {
-    "Mendix-Username": username,
-    "Mendix-ApiKey": apiKey,
-    "Content-Type": "application/json",
-  };
 }
 
 export function registerDeploymentTools(server: McpServer) {
   server.registerTool(
     "project_commit",
     {
-      description: "Open a working copy and immediately commit it (no changes) with a message - useful to checkpoint history",
+      description:
+        "Commit the current changes of the local Mendix project (a Git repo) with a message. " +
+        "Studio Pro writes .mpr changes to disk; this stages and commits them via local git.",
       inputSchema: {
-        app_id: z.string(),
+        project_path: z.string().describe("Absolute path to the Mendix project folder (contains the .mpr)"),
         message: z.string(),
-        branch: z.string().optional().default("main"),
       },
     },
-    safe(async ({ app_id, message, branch }) => {
-      const wc = await getWorkingCopy(app_id, branch);
-      const model = await wc.openModel();
-      await commitWC(wc, model, message, branch);
-      return ok(`Committed to "${branch}": ${message}`);
+    safe(async ({ project_path, message }) => {
+      await git(project_path, ["add", "-A"]);
+      const out = await git(project_path, ["commit", "-m", message]);
+      return ok(`Committed local project changes:\n${out}`);
     })
   );
 
   server.registerTool(
     "project_create_branch",
     {
-      description:
-        "Create a new branch from an existing one. Implemented by opening a working copy on the " +
-        "source branch and committing it to the new branch name (the Model SDK has no direct create-branch call).",
+      description: "Create (and check out) a new local git branch in the Mendix project.",
       inputSchema: {
-        app_id: z.string(),
+        project_path: z.string(),
         branch_name: z.string(),
-        from_branch: z.string().optional().default("main"),
+        from_branch: z.string().optional().describe("Base branch/ref; defaults to current HEAD"),
       },
     },
-    safe(async ({ app_id, branch_name, from_branch }) => {
-      const app = mendix.getApp(app_id);
-      const wc = await app.createTemporaryWorkingCopy(from_branch);
-      const model = await wc.openModel();
-      await model.flushChanges();
-      await wc.commitToRepository(branch_name, {
-        commitMessage: `Create branch "${branch_name}" from "${from_branch}"`,
-        force: true,
-      });
-      return ok(`Created branch "${branch_name}" from "${from_branch}"`);
+    safe(async ({ project_path, branch_name, from_branch }) => {
+      const args = from_branch ? ["checkout", "-b", branch_name, from_branch] : ["checkout", "-b", branch_name];
+      const out = await git(project_path, args);
+      return ok(`Created and switched to branch "${branch_name}".\n${out}`);
     })
   );
 
   server.registerTool(
     "project_get_revisions",
     {
-      description: "Get the commit history of a branch via the Team Server API",
+      description: "Get recent local git commit history of the Mendix project.",
       inputSchema: {
-        app_id: z.string(),
-        branch: z.string().optional().default("main"),
-        limit: z.number().optional().default(20),
+        project_path: z.string(),
+        limit: z.number().int().positive().optional().default(20),
       },
     },
-    safe(async ({ app_id, branch, limit }) => {
-      const repo = mendix.getApp(app_id).getRepository();
-      const commits = await repo.getBranchCommits(branch, { limit });
-      return json(commits.items);
+    safe(async ({ project_path, limit }) => {
+      const out = await git(project_path, ["log", `-n${limit}`, "--pretty=format:%h|%an|%ad|%s", "--date=short"]);
+      const commits = out
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => {
+          const [hash, author, date, ...msg] = line.split("|");
+          return { hash, author, date, message: msg.join("|") };
+        });
+      return json(commits);
     })
   );
 
   server.registerTool(
+    "project_check_errors",
+    {
+      description:
+        'Run Studio Pro\'s consistency checker over the given documents. Returns "No errors found." when clean.',
+      inputSchema: {
+        documents: z
+          .array(z.object({ documentType: z.string(), documentName: z.string() }))
+          .min(1),
+      },
+    },
+    safe(async ({ documents }) => callStudioProTool("ped_check_errors", { documents }))
+  );
+
+  const cloudStub = (name: string, description: string, inputSchema: Record<string, z.ZodTypeAny>, msg: string) =>
+    server.registerTool(name, { description, inputSchema }, safe(async () => ok(msg)));
+
+  cloudStub(
     "project_deploy",
-    {
-      description: "Deploy the Mendix app to a cloud environment via the Deploy API",
-      inputSchema: {
-        app_id: z.string(),
-        environment: z.enum(["Sandbox", "Test", "Acceptance", "Production"]).optional().default("Sandbox"),
-        version: z.string().optional(),
-      },
-    },
-    safe(async ({ app_id, environment, version }) => {
-      const res = await fetch(`https://deploy.mendix.com/api/v2/apps/${app_id}/deployments/`, {
-        method: "POST",
-        headers: deployHeaders(),
-        body: JSON.stringify({ environment_mode: environment, ...(version ? { version } : {}) }),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(`Deploy request failed: ${res.status} ${JSON.stringify(body)}`);
-      return json(body);
-    })
+    "Deploy to a cloud environment. Not available in local mode (deployment targets the Mendix cloud).",
+    { environment: z.string().optional(), version: z.string().optional() },
+    "Cloud deployment is not available in local mode. Deploy from Studio Pro (Run/Publish) or the Mendix Developer Portal. To run the app locally, use Studio Pro's Run Locally."
   );
-
-  server.registerTool(
+  cloudStub(
     "project_get_deploy_status",
-    {
-      description: "Get the status of a deployment started via project_deploy",
-      inputSchema: {
-        app_id: z.string(),
-        deployment_id: z.string(),
-      },
-    },
-    safe(async ({ app_id, deployment_id }) => {
-      const res = await fetch(`https://deploy.mendix.com/api/v2/apps/${app_id}/deployments/${deployment_id}`, {
-        headers: deployHeaders(),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(`Status request failed: ${res.status} ${JSON.stringify(body)}`);
-      return json(body);
-    })
+    "Get a cloud deployment's status. Not available in local mode.",
+    { deployment_id: z.string().optional() },
+    "Cloud deployment status is not available in local mode."
   );
-
-  server.registerTool(
+  cloudStub(
     "project_export_mpk",
-    {
-      description: "Export the app model as an .mpk file to a local path",
-      inputSchema: {
-        app_id: z.string(),
-        output_path: z.string(),
-      },
-    },
-    safe(async ({ app_id, output_path }) => {
-      const model = await getModel(app_id);
-      await model.exportMpk(output_path);
-      return ok(`Exported .mpk to ${output_path}`);
-    })
+    "Export the app as an .mpk. Not exposed by the local API — use Studio Pro (App > Export app package).",
+    { output_path: z.string().optional() },
+    "Exporting an .mpk is not exposed by Studio Pro's local API. Use Studio Pro > App > Export app package."
+  );
+  cloudStub(
+    "project_get_settings",
+    "Read project settings. Not exposed as a ped document by the local API.",
+    {},
+    "Project settings are not exposed by Studio Pro's local model API. View them in Studio Pro > Settings."
   );
 
   server.registerTool(
-    "project_get_settings",
+    "project_info",
     {
-      description: "Get the app's project settings document",
-      inputSchema: {
-        app_id: z.string(),
-      },
+      description:
+        "Report how this server reaches the model: it edits the project open in Studio Pro via its local engine. " +
+        "Commit/branch/revisions run against the project's local git repo; deploy is done in Studio Pro / the portal.",
+      inputSchema: {},
     },
-    safe(async ({ app_id }) => {
-      const model = await getModel(app_id);
-      const [settings] = model.allProjectSettings();
-      if (!settings) throw new Error("No project settings document found");
-      const loaded = await settings.load();
-      return json(loaded.toJSON());
-    })
+    safe(async () =>
+      ok(
+        "This server edits the project open in Studio Pro through its local engine (no cloud). " +
+          "project_commit/create_branch/get_revisions use the project's local git repo (pass project_path); " +
+          "deploy/export/settings are done in Studio Pro."
+      )
+    )
   );
 }

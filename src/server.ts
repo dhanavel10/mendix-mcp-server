@@ -7,29 +7,39 @@ import { registerFilesystemTools } from "./tools/filesystem.js";
 import { registerKnowledgeTools } from "./tools/knowledge.js";
 import { registerPedTools } from "./tools/ped.js";
 import { registerOqlTools } from "./tools/oql.js";
-import { registerPageTools } from "./tools/pages.js";
-import { registerFlowTools } from "./tools/flows.js";
 import { registerDomainTools } from "./tools/domain.js";
-import { registerSecurityTools } from "./tools/security.js";
-import { registerNavigationTools } from "./tools/navigation.js";
-import { registerRestTools } from "./tools/rest.js";
 import { registerEnumTools } from "./tools/enums.js";
+import { registerFlowTools } from "./tools/flows.js";
+import { registerPageTools } from "./tools/pages.js";
+import { registerNavigationTools } from "./tools/navigation.js";
+import { registerSecurityTools } from "./tools/security.js";
+import { registerRestTools } from "./tools/rest.js";
 import { registerDeploymentTools } from "./tools/deployment.js";
+import { STUDIO_PRO_MCP_URL } from "./mendix-client.js";
 
+// NOTE: This server no longer touches Mendix cloud. Every tool delegates to the
+// local Studio Pro MCP endpoint (see mendix-client.ts), which edits the project
+// currently open in Studio Pro directly on disk.
+//
+// All tool suites now delegate to the local Studio Pro engine. Deep graph/tree edits
+// (microflow bodies, page widget trees) are best assembled with the generic ped_* tools
+// plus the authoring skills (read_skill) — that is how Studio Pro's own MCP does it.
+// Navigation and user/module role management are not exposed by the local API and are
+// handled in Studio Pro directly (their tools report this).
 function buildServer(): McpServer {
-  const server = new McpServer({ name: "mendix-studio", version: "2.0.0" });
+  const server = new McpServer({ name: "mendix-studio-local", version: "3.0.0" });
 
   registerFilesystemTools(server);
   registerKnowledgeTools(server);
   registerPedTools(server);
   registerOqlTools(server);
-  registerPageTools(server);
-  registerFlowTools(server);
   registerDomainTools(server);
-  registerSecurityTools(server);
-  registerNavigationTools(server);
-  registerRestTools(server);
   registerEnumTools(server);
+  registerFlowTools(server);
+  registerPageTools(server);
+  registerNavigationTools(server);
+  registerSecurityTools(server);
+  registerRestTools(server);
   registerDeploymentTools(server);
 
   return server;
@@ -64,8 +74,7 @@ http
     try {
       const parsedBody = req.method === "POST" ? await readJsonBody(req) : undefined;
       // Stateless mode: a McpServer/Transport pair can only be connected once, so a
-      // fresh pair is built per request rather than reused (reuse crashes on the
-      // second call - the underlying Protocol throws on a second connect()).
+      // fresh pair is built per request rather than reused.
       const server = buildServer();
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => {
@@ -85,5 +94,5 @@ http
     }
   })
   .listen(PORT, () => {
-    console.log(`Mendix MCP -> http://localhost:${PORT}/mcp`);
+    console.log(`Mendix MCP (local, via Studio Pro ${STUDIO_PRO_MCP_URL}) -> http://localhost:${PORT}/mcp`);
   });

@@ -288,16 +288,40 @@ AutoNumber, Binary, HashString`.
 | `snippet_create` / `snippet_add_to_page` | Create a reusable snippet and place it on a page. |
 
 ### Pages & widgets — [`pages.ts`](src/tools/pages.ts)
+`page_add_widget` accepts any of **52 built-in Mendix widget types** (buttons, inputs, grids,
+containers, navigation/menu widgets, images, and more — everything the Model SDK exposes a
+`createIn<Container>UnderWidgets` factory for). Widget creation is dispatched generically from
+the target container's runtime type rather than a hardcoded per-type table, so it also nests
+into any container exposing a `.widgets` list (`DivContainer`, `GroupBox`, `LayoutGridColumn`,
+`TabPage`, `TableCell`, and others), not just the three original container types. Marketplace/
+pluggable widgets and Atlas theme design-property pickers are not yet supported.
+
+Property coverage beyond widget placement: plain primitives, enums, CSS/style, visibility,
+editability, and `Text`-typed properties are all generically settable; data sources cover
+database/microflow/nanoflow/context/listen-target; input widgets can be bound to entity
+attributes. Association binding is best-effort — see "Notes, limitations & gotchas" below.
+
 | Tool | Description |
 |---|---|
-| `page_add_widget` / `page_remove_widget` / `page_move_widget` | Add/remove/reposition widgets. |
+| `page_add_widget` / `page_remove_widget` / `page_move_widget` | Add/remove/reposition widgets (52 supported widget types). |
 | `page_set_widget_property` | Set a single widget property (dynamic key-value). |
-| `page_set_data_source` | Wire a widget's data source. |
+| `page_set_widget_enum_property` | Set an enum-typed widget property (e.g. a button's `buttonStyle`) by member name. |
+| `page_set_widget_text` | Set a DynamicText/Label/Button's visible text, for every project language. |
+| `page_set_widget_text_property` | Set any other `Text`-typed widget property by name (e.g. a DataView's `noEntityMessage`). |
+| `page_set_widget_attribute` | Bind an input widget (TextBox, DropDown, CheckBox, DatePicker, ...) to an entity attribute. |
+| `page_set_widget_association` | Bind an association widget (ReferenceSelector, InputReferenceSetSelector) to an association. **Best-effort** — see limitations. |
+| `page_set_data_source` | Wire a widget's data source: `database`, `microflow`, `nanoflow`, `context`, or `listen_target`. |
 | `page_set_conditional_visibility` | Set a visibility expression on a widget. |
+| `page_set_conditional_editability` | Set an editability expression on a widget. |
 | `page_set_layout` | Change the page's layout. |
 | `page_add_listview` | Add a ListView wired to an entity. |
 | `page_add_datagrid` | Add a DataGrid wired to an entity, one column per attribute. |
+| `page_add_tabpage` | Add a TabPage to an existing TabContainer. |
+| `page_add_layoutgrid_row` | Add a row of columns to an existing LayoutGrid. |
+| `page_add_table_row` | Add a row of cells to an existing Table (also backfills TableColumn definitions). |
 | `page_set_class` | Set a widget's CSS class. |
+| `page_set_widget_style` | Set a widget's inline CSS style. |
+| `page_set_widget_dynamic_class` | Set an expression-driven CSS class on a widget. |
 | `page_duplicate` | Duplicate a page. |
 | `page_set_navigation_target` | Make an ActionButton navigate to another page. |
 | `page_set_button_caption` | Set a button's caption. |
@@ -429,6 +453,16 @@ tool's result.
 - **Entity persistence** is expressed through the entity's *generalization*, not a standalone
   flag: a `NoGeneralization` with `persistable=true/false`, or a `Generalization` pointing at a
   parent entity (which then determines persistence).
+- **`page_set_widget_association` is best-effort, unverified against a live server.** Association
+  widgets (`ReferenceSelector`, `InputReferenceSetSelector`) expose the same `attributeRef` slot
+  attribute-bound widgets use, but the Model SDK's TypeScript types declare that slot as accepting
+  only entity attributes, not associations. The tool assigns the association through it anyway;
+  if the server actually rejects this, `commitWC`'s flush/commit step will surface a clear error
+  rather than silently corrupting the model — but treat the happy path as unconfirmed until you've
+  checked the result in Studio Pro.
+- **`page_set_data_source`'s `context` source type only applies to `DataView`** (a single-object
+  widget pulling its object from the page's own parameter); `database`/`microflow`/`nanoflow`/
+  `listen_target` apply to `DataView`, `ListView`, and `DataGrid` alike.
 - **`rest_import_openapi` is pragmatic, not complete.** It reads `info.title`, the server URL,
   and `paths.*.<method>.operationId`, but does **not** resolve `$ref`s or import
   parameter/response schemas.

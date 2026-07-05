@@ -1,7 +1,30 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { domainmodels, enumerations, texts, type IModel } from "mendixmodelsdk";
-import { commitWC, findDocument, findModule, getModel, getWorkingCopy, json, ok, safe, setText, splitQualifiedName } from "../mendix-client.js";
+import {
+  json,
+  ok,
+  pedCheckErrors,
+  pedCreate,
+  pedRead,
+  pedUpdate,
+  safe,
+  splitQualifiedName,
+  type PedUpdateOperation,
+} from "../mendix-client.js";
+
+// ---------------------------------------------------------------------------
+// Domain model facade over Studio Pro's local ped_* API.
+//
+// Two shapes are in play (see the Maia schemas):
+//   - CREATE (ped_create_document) uses a *simplified* $constructor schema:
+//       Entity attributes are inline { name, type, enumerationName? } objects.
+//   - UPDATE (ped_update_document) adds *full* elements with a $Type, e.g.
+//       DomainModels$Attribute { type: {$Type: ...}, value: {$Type: StoredValue} }.
+//
+// A domain model is addressed by its MODULE NAME only (never "Module.DomainModel").
+// ---------------------------------------------------------------------------
+
+const DM_TYPE = "DomainModels$DomainModel";
 
 const ATTR_TYPES = [
   "String",
@@ -10,160 +33,109 @@ const ATTR_TYPES = [
   "Decimal",
   "Boolean",
   "DateTime",
-  "Enum",
+  "Enumeration",
   "AutoNumber",
   "Binary",
-  "HashString",
+  "HashedString",
 ] as const;
 type AttrType = (typeof ATTR_TYPES)[number];
 
-// Maps our friendly attr_type names to the structureTypeName the SDK reports for each attribute type,
-// used to translate an existing (loaded) AttributeType back into one of our friendly names (see entity_copy).
-const ATTR_TYPE_STRUCTURE_NAMES: Record<AttrType, string> = {
-  String: "DomainModels$StringAttributeType",
-  Integer: "DomainModels$IntegerAttributeType",
-  Long: "DomainModels$LongAttributeType",
-  Decimal: "DomainModels$DecimalAttributeType",
-  Boolean: "DomainModels$BooleanAttributeType",
-  DateTime: "DomainModels$DateTimeAttributeType",
-  Enum: "DomainModels$EnumerationAttributeType",
-  AutoNumber: "DomainModels$AutoNumberAttributeType",
-  Binary: "DomainModels$BinaryAttributeType",
-  HashString: "DomainModels$HashedStringAttributeType",
-};
+const DELETE_BEHAVIORS = [
+  "DeleteMeAndReferences",
+  "DeleteMeButKeepReferences",
+  "DeleteMeIfNoReferences",
+] as const;
 
-const DELETE_BEHAVIORS: Record<string, domainmodels.DeletingBehavior> = {
-  DeleteMeAndReferences: domainmodels.DeletingBehavior.DeleteMeAndReferences,
-  DeleteMeButKeepReferences: domainmodels.DeletingBehavior.DeleteMeButKeepReferences,
-  DeleteMeIfNoReferences: domainmodels.DeletingBehavior.DeleteMeIfNoReferences,
-};
-
-/** Resolves a friendly structureTypeName back to one of our AttrType names, if recognized. */
-function friendlyAttrTypeName(structureTypeName: string): string {
-  const match = (Object.entries(ATTR_TYPE_STRUCTURE_NAMES) as [AttrType, string][]).find(
-    ([, v]) => v === structureTypeName
-  );
-  if (match) return match[0];
-  // Fall back to a readable label for attribute types outside our supported set (e.g. Currency, Float).
-  return structureTypeName.replace(/^DomainModels\$/, "").replace(/AttributeType$/, "");
+interface Stub {
+  $Type: string;
+  $QualifiedName: string;
+}
+interface DomainModelRoot {
+  entities: Stub[];
+  associations: Stub[];
 }
 
-/** Every module always has an auto-created DomainModel unit; this loads it fully. */
-async function getDomainModel(model: IModel, moduleName: string): Promise<domainmodels.DomainModel> {
-  const mod = findModule(model, moduleName);
-  return mod.domainModel.load();
+/** Extracts the simple (unqualified) name from a "$QualifiedName" like "Module.Entity". */
+function stubName(qualifiedName: string): string {
+  const idx = qualifiedName.indexOf(".");
+  return idx === -1 ? qualifiedName : qualifiedName.slice(idx + 1);
 }
 
-/** Finds and fully loads an entity by simple name within a module's domain model. */
-async function findEntity(model: IModel, moduleName: string, entityName: string): Promise<domainmodels.Entity> {
-  const domainModel = await getDomainModel(model, moduleName);
-  const entity = domainModel.entities.find((e) => e.name === entityName);
-  if (!entity) throw new Error(`Entity "${entityName}" not found in module "${moduleName}"`);
-  return entity.load();
+/** Reads the domain model root of a module and returns its entity/association stub lists. */
+async function readDomainModel(moduleName: string): Promise<DomainModelRoot> {
+  const res = await pedRead<{ results: { path: string; result: DomainModelRoot }[] }>(DM_TYPE, moduleName, ["/"]);
+  const root = res.results?.[0]?.result;
+  if (!root) throw new Error(`Could not read domain model for module "${moduleName}"`);
+  return root;
 }
 
-/** Finds and fully loads an entity from a "Module.Entity" qualified name. */
-async function findEntityByQualifiedName(model: IModel, qualifiedName: string): Promise<domainmodels.Entity> {
+/** Returns the index of an entity within the module's domain model, throwing if absent. */
+async function entityIndex(moduleName: string, entityName: string): Promise<number> {
+  const root = await readDomainModel(moduleName);
+  const idx = (root.entities ?? []).findIndex((e) => stubName(e.$QualifiedName) === entityName);
+  if (idx === -1) throw new Error(`Entity "${entityName}" not found in module "${moduleName}"`);
+  return idx;
+}
+
+/** Resolves a "Module.Entity" qualified name to a $id(/entities/N) reference within that module's domain model. */
+async function entityIdRef(qualifiedName: string, expectedModule: string): Promise<string> {
   const { moduleName, name } = splitQualifiedName(qualifiedName);
-  return findEntity(model, moduleName, name);
+  if (moduleName !== expectedModule) {
+    throw new Error(
+      `Cross-module associations (parent/child in "${moduleName}" vs document module "${expectedModule}") ` +
+        "are not supported by this facade; create the association in Studio Pro or via ped_update_document."
+    );
+  }
+  const idx = await entityIndex(moduleName, name);
+  return `$id(/entities/${idx})`;
 }
 
 /**
- * Creates and assigns the correct domainmodels.XxxAttributeType instance for `attribute`.
- * For attrType "Enum", `enumQualifiedName` (e.g. "MyModule.MyEnum") is required.
+ * Builds the SIMPLIFIED attribute object the engine expects when adding to an
+ * entity's /attributes array: { name, type: "<TypeName>", enumerationName? }.
+ * (The engine expands the concrete AttributeType/StoredValue internally; the full
+ * $Type element form is rejected here.)
  */
-async function createAttributeType(
-  model: IModel,
-  attribute: domainmodels.Attribute,
+function buildAttributeValue(
+  attrName: string,
   attrType: AttrType,
-  enumQualifiedName?: string
-): Promise<domainmodels.AttributeType> {
-  switch (attrType) {
-    case "String":
-      return domainmodels.StringAttributeType.createInAttributeUnderType(attribute);
-    case "Integer":
-      return domainmodels.IntegerAttributeType.createInAttributeUnderType(attribute);
-    case "Long":
-      return domainmodels.LongAttributeType.createInAttributeUnderType(attribute);
-    case "Decimal":
-      return domainmodels.DecimalAttributeType.createInAttributeUnderType(attribute);
-    case "Boolean":
-      return domainmodels.BooleanAttributeType.createInAttributeUnderType(attribute);
-    case "DateTime":
-      return domainmodels.DateTimeAttributeType.createInAttributeUnderType(attribute);
-    case "AutoNumber":
-      return domainmodels.AutoNumberAttributeType.createInAttributeUnderType(attribute);
-    case "Binary":
-      return domainmodels.BinaryAttributeType.createInAttributeUnderType(attribute);
-    case "HashString":
-      return domainmodels.HashedStringAttributeType.createInAttributeUnderType(attribute);
-    case "Enum": {
-      if (!enumQualifiedName) {
-        throw new Error('attr_type "Enum" requires "enum_qualified_name" (e.g. "MyModule.MyEnum")');
-      }
-      const { moduleName, name } = splitQualifiedName(enumQualifiedName);
-      const doc = findDocument(model, moduleName, name);
-      const enumeration = (await doc.load()) as unknown as enumerations.IEnumeration;
-      const enumType = domainmodels.EnumerationAttributeType.createInAttributeUnderType(attribute);
-      enumType.enumeration = enumeration;
-      return enumType;
-    }
+  opts: { enumQualifiedName?: string }
+): Record<string, unknown> {
+  const value: Record<string, unknown> = { name: attrName, type: attrType };
+  if (attrType === "Enumeration") {
+    if (!opts.enumQualifiedName) throw new Error('attr_type "Enumeration" requires enum_qualified_name');
+    value.enumerationName = opts.enumQualifiedName;
   }
+  return value;
 }
 
-/** Best-effort clone of an attribute's type onto a newly created attribute (used by entity_copy). */
-async function cloneAttributeType(
-  model: IModel,
-  newAttribute: domainmodels.Attribute,
-  sourceType: domainmodels.AttributeType
-): Promise<void> {
-  const friendly = friendlyAttrTypeName(sourceType.structureTypeName);
-  const attrType = (ATTR_TYPES as readonly string[]).includes(friendly) ? (friendly as AttrType) : "String";
-
-  if (attrType === "Enum") {
-    const enumQualifiedName = (sourceType as domainmodels.EnumerationAttributeType).enumerationQualifiedName;
-    await createAttributeType(model, newAttribute, attrType, enumQualifiedName);
-    return;
-  }
-
-  const newType = await createAttributeType(model, newAttribute, attrType);
-  if (attrType === "String") {
-    (newType as domainmodels.StringAttributeType).length = (sourceType as domainmodels.StringAttributeType).length;
-  }
+/** Returns the index of a named attribute within an entity, throwing if absent. */
+async function attributeIndex(moduleName: string, entityIdx: number, attrName: string): Promise<number> {
+  const res = await pedRead<{ results: { result: { attributes?: { $QualifiedName: string }[] } }[] }>(
+    DM_TYPE,
+    moduleName,
+    [`/entities/${entityIdx}`]
+  );
+  const stubs = res.results?.[0]?.result?.attributes ?? [];
+  // Attribute qualified names have three parts (Module.Entity.Attr) — match the LAST segment.
+  const idx = stubs.findIndex((a) => a.$QualifiedName.split(".").pop() === attrName);
+  if (idx === -1) throw new Error(`Attribute "${attrName}" not found on entity index ${entityIdx}`);
+  return idx;
 }
 
-/**
- * Adds a "not empty" validation rule for `attribute`.
- * A ValidationRule requires both a `ruleInfo` (here a RequiredRuleInfo) and an
- * `errorMessage` (a texts.Text). The error message is user-visible text, so it is
- * populated for every configured project language via the shared setText helper to
- * avoid Studio Pro consistency errors on multi-language apps.
- */
-async function addRequiredRule(
-  model: IModel,
-  entity: domainmodels.Entity,
-  attribute: domainmodels.Attribute,
-  message?: string
-): Promise<void> {
-  const rule = domainmodels.ValidationRule.createIn(entity);
-  rule.attribute = attribute;
-  domainmodels.RequiredRuleInfo.createIn(rule);
-  const errorMessage = texts.Text.createInValidationRuleUnderErrorMessage(rule);
-  await setText(model, errorMessage, message ?? `'${attribute.name}' is required.`);
+/** Returns the index of a named association within a module's domain model, throwing if absent. */
+async function associationIndex(moduleName: string, assocName: string): Promise<number> {
+  const root = await readDomainModel(moduleName);
+  const idx = (root.associations ?? []).findIndex((a) => stubName(a.$QualifiedName) === assocName);
+  if (idx === -1) throw new Error(`Association "${assocName}" not found in module "${moduleName}"`);
+  return idx;
 }
 
-/** Describes an entity's persistence: NoGeneralization exposes `persistable` directly; Generalization inherits it. */
-async function describeGeneralization(
-  entity: domainmodels.Entity
-): Promise<{ persistent: boolean | null; extends: string | null }> {
-  const gen = await entity.generalization.load();
-  if (gen instanceof domainmodels.NoGeneralization) {
-    return { persistent: gen.persistable, extends: null };
-  }
-  if (gen instanceof domainmodels.Generalization) {
-    return { persistent: null, extends: gen.generalizationQualifiedName };
-  }
-  return { persistent: null, extends: null };
+/** Runs the consistency checker for a module's domain model and appends the result to a message. */
+async function withCheck(moduleName: string, message: string): Promise<string> {
+  const check = await pedCheckErrors([{ documentType: DM_TYPE, documentName: moduleName }]);
+  const checkText = typeof check === "string" ? check : JSON.stringify(check);
+  return `${message}\nConsistency check: ${checkText}`;
 }
 
 export function registerDomainTools(server: McpServer) {
@@ -171,128 +143,99 @@ export function registerDomainTools(server: McpServer) {
     "entity_create",
     {
       description:
-        "Create a new entity in a module's domain model. Note: this SDK version has no standalone " +
-        '"persistent" flag on Entity itself - persistence is expressed via the entity\'s generalization: ' +
-        "a NoGeneralization with persistable=true/false (the default, when no parent entity is given), " +
-        "or a Generalization pointing at a parent entity (which then determines persistence).",
+        "Create a new entity in a module's domain model (in the project open in Studio Pro). " +
+        "Optionally give a parent entity to extend (generalization) and an initial set of attributes.",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         entity_name: z.string(),
-        persistent: z.boolean().optional().default(true),
         generalization: z
           .string()
           .optional()
-          .describe(
-            'Qualified name of a parent entity to extend, e.g. "MyModule.BaseEntity" or "System.Owner". ' +
-              'When given, "persistent" is ignored since persistence is inherited from the parent.'
-          ),
+          .describe('Qualified name of a parent entity to extend, e.g. "MyModule.BaseEntity" or "System.User"'),
+        attributes: z
+          .array(
+            z.object({
+              name: z.string(),
+              type: z.enum(ATTR_TYPES).optional().default("String"),
+              enum_qualified_name: z.string().optional().describe('Required when type is "Enumeration"'),
+            })
+          )
+          .optional()
+          .describe("Optional initial attributes to create with the entity"),
       },
     },
-    safe(async ({ app_id, module_name, entity_name, persistent, generalization }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const domainModel = await getDomainModel(model, module_name);
-      if (domainModel.entities.some((e) => e.name === entity_name)) {
+    safe(async ({ module_name, entity_name, generalization, attributes }) => {
+      const root = await readDomainModel(module_name);
+      if ((root.entities ?? []).some((e) => stubName(e.$QualifiedName) === entity_name)) {
         throw new Error(`Entity "${entity_name}" already exists in module "${module_name}"`);
       }
-
-      const entity = domainmodels.Entity.createIn(domainModel);
-      entity.name = entity_name;
-
-      if (generalization) {
-        const parent = await findEntityByQualifiedName(model, generalization);
-        const gen = domainmodels.Generalization.createIn(entity);
-        gen.generalization = parent;
-      } else {
-        const noGen = domainmodels.NoGeneralization.createIn(entity);
-        noGen.persistable = persistent;
+      const idx = (root.entities ?? []).length;
+      const entityElement: Record<string, unknown> = {
+        $Type: "DomainModels$Entity",
+        name: entity_name,
+        location: { x: 100 + (idx % 5) * 220, y: 100 + Math.floor(idx / 5) * 120 },
+      };
+      if (generalization) entityElement.generalization = generalization;
+      if (attributes?.length) {
+        entityElement.attributes = attributes.map((a) => ({
+          name: a.name,
+          type: a.type ?? "String",
+          ...(a.enum_qualified_name ? { enumerationName: a.enum_qualified_name } : {}),
+        }));
       }
-
-      await commitWC(wc, model, `Create entity "${entity_name}" in module "${module_name}"`);
-      return ok(`Created entity "${entity_name}" in module "${module_name}" (id: ${entity.id})`);
+      const op: PedUpdateOperation = { path: "/entities", operation: { type: "add", value: entityElement } };
+      await pedUpdate(DM_TYPE, module_name, [op]);
+      return ok(await withCheck(module_name, `Created entity "${module_name}.${entity_name}".`));
     })
   );
 
   server.registerTool(
     "entity_add_attribute",
     {
-      description: "Add an attribute to an entity, with an optional default value and required (not-empty) rule",
+      description: "Add an attribute (with optional default value and String length) to an existing entity",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         entity_name: z.string(),
         attr_name: z.string(),
         attr_type: z.enum(ATTR_TYPES),
-        default: z.string().optional().describe("Default value, stored as a string regardless of attr_type"),
-        required: z.boolean().optional().default(false),
-        required_message: z
-          .string()
-          .optional()
-          .describe('Custom "not empty" validation error message; only used when required=true'),
-        length: z
-          .number()
-          .int()
-          .positive()
-          .optional()
-          .describe('Maximum length for String attributes (defaults to 200); ignored for other types'),
-        enum_qualified_name: z
-          .string()
-          .optional()
-          .describe('Required when attr_type is "Enum", e.g. "MyModule.MyEnum"'),
+        enum_qualified_name: z.string().optional().describe('Required when attr_type is "Enumeration"'),
       },
     },
-    safe(async ({ app_id, module_name, entity_name, attr_name, attr_type, default: defaultValue, required, required_message, length, enum_qualified_name }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const entity = await findEntity(model, module_name, entity_name);
-      if (entity.attributes.some((a) => a.name === attr_name)) {
-        throw new Error(`Attribute "${attr_name}" already exists on entity "${entity_name}"`);
-      }
-
-      const attribute = domainmodels.Attribute.createIn(entity);
-      attribute.name = attr_name;
-      const createdType = await createAttributeType(model, attribute, attr_type, enum_qualified_name);
-      if (length !== undefined && createdType instanceof domainmodels.StringAttributeType) {
-        createdType.length = length;
-      }
-
-      // Attribute.value is a required property; StoredValue is what Studio Pro creates
-      // for every attribute (an empty defaultValue means "no default value").
-      const storedValue = domainmodels.StoredValue.createIn(attribute);
-      storedValue.defaultValue = defaultValue ?? "";
-
-      if (required) await addRequiredRule(model, entity, attribute, required_message);
-
-      await commitWC(wc, model, `Add attribute "${attr_name}" to entity "${entity_name}" in ${module_name}`);
-      return ok(`Added attribute "${attr_name}" (${attr_type}) to "${module_name}.${entity_name}" (id: ${attribute.id})`);
+    safe(async ({ module_name, entity_name, attr_name, attr_type, enum_qualified_name }) => {
+      const idx = await entityIndex(module_name, entity_name);
+      const attrValue = buildAttributeValue(attr_name, attr_type, { enumQualifiedName: enum_qualified_name });
+      const op: PedUpdateOperation = {
+        path: `/entities/${idx}/attributes`,
+        operation: { type: "add", value: attrValue },
+      };
+      await pedUpdate(DM_TYPE, module_name, [op]);
+      return ok(await withCheck(module_name, `Added attribute "${attr_name}" (${attr_type}) to "${module_name}.${entity_name}".`));
     })
   );
 
   server.registerTool(
     "entity_update_attribute",
     {
-      description: "Apply a set of property updates (key-value pairs) to an existing attribute",
+      description:
+        "Apply scalar property updates to an existing attribute (e.g. rename via {\"name\":\"NewName\"}, or " +
+        "documentation). Note: changing the attribute's data TYPE is not supported here — delete and re-add it.",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         entity_name: z.string(),
         attr_name: z.string(),
         updates: z.record(z.string(), z.unknown()),
       },
     },
-    safe(async ({ app_id, module_name, entity_name, attr_name, updates }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const entity = await findEntity(model, module_name, entity_name);
-      const attribute = entity.attributes.find((a) => a.name === attr_name);
-      if (!attribute) throw new Error(`Attribute "${attr_name}" not found on entity "${entity_name}"`);
-      const loaded = await attribute.load();
-      for (const [key, value] of Object.entries(updates)) {
-        (loaded as unknown as Record<string, unknown>)[key] = value;
-      }
-      await commitWC(wc, model, `Update attribute "${attr_name}" on entity "${entity_name}" in ${module_name}`);
-      return ok(`Updated attribute "${attr_name}" on "${module_name}.${entity_name}" with ${Object.keys(updates).length} propert${Object.keys(updates).length === 1 ? "y" : "ies"}`);
+    safe(async ({ module_name, entity_name, attr_name, updates }) => {
+      const eIdx = await entityIndex(module_name, entity_name);
+      const aIdx = await attributeIndex(module_name, eIdx, attr_name);
+      const ops: PedUpdateOperation[] = Object.entries(updates).map(([key, value]) => ({
+        path: `/entities/${eIdx}/attributes/${aIdx}/${key}`,
+        operation: { type: "set", value },
+      }));
+      if (ops.length === 0) throw new Error("No updates provided");
+      await pedUpdate(DM_TYPE, module_name, ops);
+      return ok(await withCheck(module_name, `Updated attribute "${attr_name}" on "${module_name}.${entity_name}".`));
     })
   );
 
@@ -301,55 +244,18 @@ export function registerDomainTools(server: McpServer) {
     {
       description: "Delete an attribute from an entity",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         entity_name: z.string(),
         attr_name: z.string(),
       },
     },
-    safe(async ({ app_id, module_name, entity_name, attr_name }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const entity = await findEntity(model, module_name, entity_name);
-      const attribute = entity.attributes.find((a) => a.name === attr_name);
-      if (!attribute) throw new Error(`Attribute "${attr_name}" not found on entity "${entity_name}"`);
-      attribute.delete();
-      await commitWC(wc, model, `Delete attribute "${attr_name}" from entity "${entity_name}" in ${module_name}`);
-      return ok(`Deleted attribute "${attr_name}" from "${module_name}.${entity_name}"`);
-    })
-  );
-
-  server.registerTool(
-    "entity_list_attributes",
-    {
-      description: "List the attributes of an entity with their names and types",
-      inputSchema: {
-        app_id: z.string(),
-        module_name: z.string(),
-        entity_name: z.string(),
-      },
-    },
-    safe(async ({ app_id, module_name, entity_name }) => {
-      const model = await getModel(app_id);
-      const entity = await findEntity(model, module_name, entity_name);
-      const attributes = await Promise.all(
-        entity.attributes.map(async (a) => {
-          const loaded = await a.load();
-          const type = await loaded.type.load();
-          const info: Record<string, unknown> = {
-            name: loaded.name,
-            type: friendlyAttrTypeName(type.structureTypeName),
-          };
-          if (type instanceof domainmodels.EnumerationAttributeType) {
-            info.enumeration = type.enumerationQualifiedName;
-          }
-          if (type instanceof domainmodels.StringAttributeType) {
-            info.length = type.length;
-          }
-          return info;
-        })
-      );
-      return json(attributes);
+    safe(async ({ module_name, entity_name, attr_name }) => {
+      const eIdx = await entityIndex(module_name, entity_name);
+      const aIdx = await attributeIndex(module_name, eIdx, attr_name);
+      await pedUpdate(DM_TYPE, module_name, [
+        { path: `/entities/${eIdx}/attributes`, operation: { type: "remove", index: aIdx } },
+      ]);
+      return ok(`Deleted attribute "${attr_name}" from "${module_name}.${entity_name}".`);
     })
   );
 
@@ -357,55 +263,38 @@ export function registerDomainTools(server: McpServer) {
     "entity_set_access_rules",
     {
       description:
-        "Create or update an access rule for a module role on an entity. read/write are combined into a single " +
-        "member access level (None/ReadOnly/ReadWrite) since that's how this SDK models entity access; " +
-        "per-attribute overrides are not supported by this tool.",
+        "Add an access rule granting a module role CRUD access to an entity. read/write map to the rule's default " +
+        "member access (None/ReadOnly/ReadWrite). Roles are referenced by name.",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         entity_name: z.string(),
-        role_name: z.string().describe("Name of a module role defined in this module's security document"),
+        role_name: z.string().describe("Module role name"),
         create: z.boolean().optional().default(false),
-        read: z.boolean().optional().default(false),
+        read: z.boolean().optional().default(true),
         write: z.boolean().optional().default(false),
         delete: z.boolean().optional().default(false),
-        xpath: z.string().optional().describe("Optional XPath constraint restricting which objects are readable"),
+        xpath: z.string().optional(),
       },
     },
-    safe(async ({ app_id, module_name, entity_name, role_name, create, read, write, delete: canDelete, xpath }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const entity = await findEntity(model, module_name, entity_name);
-      const moduleSecurity = await findModule(model, module_name).moduleSecurity.load();
-      const moduleRole = moduleSecurity.moduleRoles.find((r) => r.name === role_name);
-      if (!moduleRole) throw new Error(`Module role "${role_name}" not found in module "${module_name}"`);
-
-      let rule: domainmodels.AccessRule | undefined;
-      for (const candidate of entity.accessRules) {
-        const loadedCandidate = await candidate.load();
-        if (loadedCandidate.moduleRoles.some((r) => r.name === role_name)) {
-          rule = loadedCandidate;
-          break;
-        }
-      }
-      if (!rule) {
-        rule = domainmodels.AccessRule.createInEntityUnderAccessRules(entity);
-        rule.moduleRoles.push(moduleRole);
-      }
-
-      rule.allowCreate = create;
-      rule.allowDelete = canDelete;
-      rule.defaultMemberAccessRights = write
-        ? domainmodels.MemberAccessRights.ReadWrite
-        : read
-          ? domainmodels.MemberAccessRights.ReadOnly
-          : domainmodels.MemberAccessRights.None;
+    safe(async ({ module_name, entity_name, role_name, create, read, write, delete: allowDelete, xpath }) => {
+      const idx = await entityIndex(module_name, entity_name);
+      const rule: Record<string, unknown> = {
+        $Type: "DomainModels$AccessRule",
+        moduleRoles: [role_name],
+        allowCreate: create,
+        allowDelete,
+        defaultMemberAccessRights: write ? "ReadWrite" : read ? "ReadOnly" : "None",
+      };
       if (xpath !== undefined) rule.xPathConstraint = xpath;
-
-      await commitWC(wc, model, `Set access rule for role "${role_name}" on entity "${entity_name}" in ${module_name}`);
+      await pedUpdate(DM_TYPE, module_name, [
+        { path: `/entities/${idx}/accessRules`, operation: { type: "add", value: rule } },
+      ]);
       return ok(
-        `Access rule for role "${role_name}" on "${module_name}.${entity_name}" set ` +
-          `(create=${create}, read=${read}, write=${write}, delete=${canDelete})`
+        await withCheck(
+          module_name,
+          `Added access rule for role "${role_name}" on "${module_name}.${entity_name}" ` +
+            `(create=${create}, read=${read}, write=${write}, delete=${allowDelete}).`
+        )
       );
     })
   );
@@ -414,149 +303,147 @@ export function registerDomainTools(server: McpServer) {
     "entity_copy",
     {
       description:
-        "Deep-copy an entity within the same module on a best-effort basis: attribute names, types " +
-        "(including enum references and string lengths) and default values are cloned. Access rules, " +
-        "validation rules and generalization hierarchy are NOT cloned (the copy is created as a plain " +
-        "persistent entity, or non-persistent if the source is non-persistent).",
+        "Copy an entity within the same module: creates a new entity with the same attributes (name + type, " +
+        "including enumeration references). Access rules, validation rules and generalization are NOT copied.",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         source_entity: z.string(),
         new_entity_name: z.string(),
       },
     },
-    safe(async ({ app_id, module_name, source_entity, new_entity_name }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const domainModel = await getDomainModel(model, module_name);
-      const source = domainModel.entities.find((e) => e.name === source_entity);
-      if (!source) throw new Error(`Entity "${source_entity}" not found in module "${module_name}"`);
-      if (domainModel.entities.some((e) => e.name === new_entity_name)) {
+    safe(async ({ module_name, source_entity, new_entity_name }) => {
+      const root = await readDomainModel(module_name);
+      if ((root.entities ?? []).some((e) => stubName(e.$QualifiedName) === new_entity_name)) {
         throw new Error(`Entity "${new_entity_name}" already exists in module "${module_name}"`);
       }
-      const loadedSource = await source.load();
-
-      const copy = domainmodels.Entity.createIn(domainModel);
-      copy.name = new_entity_name;
-
-      const sourceGen = await loadedSource.generalization.load();
-      const noGen = domainmodels.NoGeneralization.createIn(copy);
-      noGen.persistable = sourceGen instanceof domainmodels.NoGeneralization ? sourceGen.persistable : true;
-
-      for (const attr of loadedSource.attributes) {
-        const loadedAttr = await attr.load();
-        const newAttr = domainmodels.Attribute.createIn(copy);
-        newAttr.name = loadedAttr.name;
-
-        const loadedType = await loadedAttr.type.load();
-        await cloneAttributeType(model, newAttr, loadedType);
-
-        const loadedValue = await loadedAttr.value.load();
-        const storedValue = domainmodels.StoredValue.createIn(newAttr);
-        storedValue.defaultValue = loadedValue instanceof domainmodels.StoredValue ? loadedValue.defaultValue : "";
-      }
-
-      await commitWC(wc, model, `Copy entity "${source_entity}" to "${new_entity_name}" in module "${module_name}"`);
-      return ok(
-        `Copied "${module_name}.${source_entity}" to "${new_entity_name}" (id: ${copy.id}). ` +
-          "Attributes and default values were copied; access rules, validation rules and the generalization " +
-          "hierarchy were not."
+      const srcIdx = await entityIndex(module_name, source_entity);
+      const srcRes = await pedRead<{ results: { result: { attributes?: { $QualifiedName: string }[] } }[] }>(
+        DM_TYPE,
+        module_name,
+        [`/entities/${srcIdx}`]
       );
+      const stubs = srcRes.results?.[0]?.result?.attributes ?? [];
+      const attributes: Record<string, unknown>[] = [];
+      for (let i = 0; i < stubs.length; i++) {
+        const aRes = await pedRead<{ results: { result: { name: string; type?: { $Type: string; enumeration?: string } } }[] }>(
+          DM_TYPE,
+          module_name,
+          [`/entities/${srcIdx}/attributes/${i}`]
+        );
+        const a = aRes.results?.[0]?.result;
+        const friendly = (a?.type?.$Type ?? "").replace(/^DomainModels\$/, "").replace(/AttributeType$/, "");
+        const attr: Record<string, unknown> = { name: a?.name, type: friendly || "String" };
+        if (friendly === "Enumeration" && a?.type?.enumeration) attr.enumerationName = a.type.enumeration;
+        attributes.push(attr);
+      }
+      const targetIdx = (root.entities ?? []).length;
+      const entityElement = {
+        $Type: "DomainModels$Entity",
+        name: new_entity_name,
+        location: { x: 100 + (targetIdx % 5) * 220, y: 100 + Math.floor(targetIdx / 5) * 120 },
+        attributes,
+      };
+      await pedUpdate(DM_TYPE, module_name, [{ path: "/entities", operation: { type: "add", value: entityElement } }]);
+      return ok(
+        await withCheck(
+          module_name,
+          `Copied "${module_name}.${source_entity}" to "${new_entity_name}" (${attributes.length} attribute(s)).`
+        )
+      );
+    })
+  );
+
+  server.registerTool(
+    "entity_list_attributes",
+    {
+      description: "List the attributes of an entity with their names and types",
+      inputSchema: {
+        module_name: z.string(),
+        entity_name: z.string(),
+      },
+    },
+    safe(async ({ module_name, entity_name }) => {
+      const idx = await entityIndex(module_name, entity_name);
+      const res = await pedRead<{ results: { result: { attributes?: { $QualifiedName: string }[] } }[] }>(
+        DM_TYPE,
+        module_name,
+        [`/entities/${idx}`]
+      );
+      const stubs = res.results?.[0]?.result?.attributes ?? [];
+      const attributes = [];
+      for (let i = 0; i < stubs.length; i++) {
+        const attrRes = await pedRead<{ results: { result: { name: string; type?: { $Type: string } } }[] }>(
+          DM_TYPE,
+          module_name,
+          [`/entities/${idx}/attributes/${i}`]
+        );
+        const attr = attrRes.results?.[0]?.result;
+        attributes.push({
+          name: attr?.name,
+          type: (attr?.type?.$Type ?? "").replace(/^DomainModels\$/, "").replace(/AttributeType$/, ""),
+        });
+      }
+      return json(attributes);
     })
   );
 
   server.registerTool(
     "entity_delete",
     {
-      description: "Delete an entity from a module's domain model",
+      description: "Delete an entity from a module's domain model (by index within the domain model)",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         entity_name: z.string(),
       },
     },
-    safe(async ({ app_id, module_name, entity_name }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const entity = await findEntity(model, module_name, entity_name);
-      entity.delete();
-      await commitWC(wc, model, `Delete entity "${entity_name}" from module "${module_name}"`);
-      return ok(`Deleted entity "${entity_name}" from module "${module_name}"`);
+    safe(async ({ module_name, entity_name }) => {
+      const idx = await entityIndex(module_name, entity_name);
+      const op: PedUpdateOperation = { path: "/entities", operation: { type: "remove", index: idx } };
+      await pedUpdate(DM_TYPE, module_name, [op]);
+      return ok(`Deleted entity "${module_name}.${entity_name}".`);
     })
   );
 
   server.registerTool(
     "association_create",
     {
-      description: "Create an association between two entities (parent/child may be in different modules)",
+      description:
+        "Create an association between two entities in the SAME module. parent/child are qualified entity " +
+        "names within module_name. Cross-module associations are not supported by this facade.",
       inputSchema: {
-        app_id: z.string(),
-        module_name: z.string().describe("Module the association document itself will live in"),
+        module_name: z.string().describe("Module the association and both entities live in"),
         parent_entity: z.string().describe('Qualified name, e.g. "MyModule.Customer"'),
         child_entity: z.string().describe('Qualified name, e.g. "MyModule.Order"'),
         assoc_name: z.string(),
-        type: z.enum(["Reference", "ReferenceSet"]),
+        type: z.enum(["Reference", "ReferenceSet"]).optional().default("Reference"),
         owner: z.enum(["Default", "Both"]).optional().default("Default"),
-        on_delete: z
-          .enum(["DeleteMeAndReferences", "DeleteMeButKeepReferences", "DeleteMeIfNoReferences"])
-          .optional()
-          .default("DeleteMeButKeepReferences")
-          .describe("Default delete behavior for both sides; override a single side with on_delete_parent/on_delete_child"),
-        on_delete_parent: z
-          .enum(["DeleteMeAndReferences", "DeleteMeButKeepReferences", "DeleteMeIfNoReferences"])
-          .optional()
-          .describe("Overrides on_delete for the parent side only"),
-        on_delete_child: z
-          .enum(["DeleteMeAndReferences", "DeleteMeButKeepReferences", "DeleteMeIfNoReferences"])
-          .optional()
-          .describe("Overrides on_delete for the child side only"),
-        parent_error_message: z
-          .string()
-          .optional()
-          .describe('Error message shown when the parent side is "DeleteMeIfNoReferences" and references still exist'),
-        child_error_message: z
-          .string()
-          .optional()
-          .describe('Error message shown when the child side is "DeleteMeIfNoReferences" and references still exist'),
+        on_delete_parent: z.enum(DELETE_BEHAVIORS).optional().default("DeleteMeButKeepReferences"),
+        on_delete_child: z.enum(DELETE_BEHAVIORS).optional().default("DeleteMeButKeepReferences"),
       },
     },
-    safe(async ({ app_id, module_name, parent_entity, child_entity, assoc_name, type, owner, on_delete, on_delete_parent, on_delete_child, parent_error_message, child_error_message }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const domainModel = await getDomainModel(model, module_name);
-      const parent = await findEntityByQualifiedName(model, parent_entity);
-      const child = await findEntityByQualifiedName(model, child_entity);
-
-      const association = domainmodels.Association.createIn(domainModel);
-      association.name = assoc_name;
-      // parent, child, type and owner are all required properties on an Association.
-      association.parent = parent;
-      association.child = child;
-      association.type = type === "Reference" ? domainmodels.AssociationType.Reference : domainmodels.AssociationType.ReferenceSet;
-      association.owner = owner === "Both" ? domainmodels.AssociationOwner.Both : domainmodels.AssociationOwner.Default;
-
-      // An Association requires a delete behavior with a DeletingBehavior on both sides.
-      const deleteBehavior = domainmodels.AssociationDeleteBehavior.createIn(association);
-      const parentBehavior = DELETE_BEHAVIORS[on_delete_parent ?? on_delete];
-      const childBehavior = DELETE_BEHAVIORS[on_delete_child ?? on_delete];
-      deleteBehavior.parentDeleteBehavior = parentBehavior;
-      deleteBehavior.childDeleteBehavior = childBehavior;
-
-      // The "delete only if not referenced" behavior surfaces a user-visible error message
-      // (a texts.Text) when references still exist; populate it for all languages via setText.
-      if (parentBehavior === domainmodels.DeletingBehavior.DeleteMeIfNoReferences) {
-        const msg = texts.Text.createInAssociationDeleteBehaviorUnderParentErrorMessage(deleteBehavior);
-        await setText(model, msg, parent_error_message ?? `Cannot delete "${parent_entity}" while it is still associated via "${assoc_name}".`);
-      }
-      if (childBehavior === domainmodels.DeletingBehavior.DeleteMeIfNoReferences) {
-        const msg = texts.Text.createInAssociationDeleteBehaviorUnderChildErrorMessage(deleteBehavior);
-        await setText(model, msg, child_error_message ?? `Cannot delete "${child_entity}" while it is still associated via "${assoc_name}".`);
-      }
-
-      await commitWC(wc, model, `Create association "${assoc_name}" in module "${module_name}"`);
+    safe(async ({ module_name, parent_entity, child_entity, assoc_name, type, owner, on_delete_parent, on_delete_child }) => {
+      const parentRef = await entityIdRef(parent_entity, module_name);
+      const childRef = await entityIdRef(child_entity, module_name);
+      const assocElement = {
+        $Type: "DomainModels$Association",
+        name: assoc_name,
+        type,
+        owner,
+        parent: parentRef,
+        child: childRef,
+        deleteBehavior: {
+          $Type: "DomainModels$AssociationDeleteBehavior",
+          parentDeleteBehavior: on_delete_parent,
+          childDeleteBehavior: on_delete_child,
+        },
+      };
+      const op: PedUpdateOperation = { path: "/associations", operation: { type: "add", value: assocElement } };
+      await pedUpdate(DM_TYPE, module_name, [op]);
       return ok(
-        `Created ${type} association "${assoc_name}" from "${parent_entity}" to "${child_entity}" ` +
-          `in module "${module_name}" (id: ${association.id})`
+        await withCheck(
+          module_name,
+          `Created ${type} association "${assoc_name}" from "${parent_entity}" to "${child_entity}".`
+        )
       );
     })
   );
@@ -564,71 +451,56 @@ export function registerDomainTools(server: McpServer) {
   server.registerTool(
     "association_set_properties",
     {
-      description: "Apply a set of property updates (key-value pairs) to an existing association",
+      description:
+        "Apply scalar property updates to an existing association (e.g. {\"type\":\"ReferenceSet\"}, " +
+        "{\"owner\":\"Both\"}). Deep nested changes (delete behavior) should use ped_update_document.",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
         assoc_name: z.string(),
         updates: z.record(z.string(), z.unknown()),
       },
     },
-    safe(async ({ app_id, module_name, assoc_name, updates }) => {
-      const wc = await getWorkingCopy(app_id);
-      const model = await wc.openModel();
-      const domainModel = await getDomainModel(model, module_name);
-      const association = domainModel.associations.find((a) => a.name === assoc_name);
-      if (!association) throw new Error(`Association "${assoc_name}" not found in module "${module_name}"`);
-      const loaded = await association.load();
-      for (const [key, value] of Object.entries(updates)) {
-        (loaded as unknown as Record<string, unknown>)[key] = value;
-      }
-      await commitWC(wc, model, `Update association "${assoc_name}" in module "${module_name}"`);
-      return ok(`Updated association "${assoc_name}" in "${module_name}" with ${Object.keys(updates).length} propert${Object.keys(updates).length === 1 ? "y" : "ies"}`);
+    safe(async ({ module_name, assoc_name, updates }) => {
+      const idx = await associationIndex(module_name, assoc_name);
+      const ops: PedUpdateOperation[] = Object.entries(updates).map(([key, value]) => ({
+        path: `/associations/${idx}/${key}`,
+        operation: { type: "set", value },
+      }));
+      if (ops.length === 0) throw new Error("No updates provided");
+      await pedUpdate(DM_TYPE, module_name, ops);
+      return ok(await withCheck(module_name, `Updated association "${assoc_name}" in "${module_name}".`));
     })
   );
 
   server.registerTool(
     "domain_model_export",
     {
-      description: "Export a curated summary of a module's domain model: entities (with attributes) and associations",
+      description: "Export a summary of a module's domain model: entities and associations",
       inputSchema: {
-        app_id: z.string(),
         module_name: z.string(),
       },
     },
-    safe(async ({ app_id, module_name }) => {
-      const model = await getModel(app_id);
-      const domainModel = await getDomainModel(model, module_name);
+    safe(async ({ module_name }) => {
+      const res = await pedRead(DM_TYPE, module_name, ["/"]);
+      // Pass the engine's own JSON straight through (entity/association stubs with qualified names).
+      return { content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }] };
+    })
+  );
 
-      const entities = await Promise.all(
-        domainModel.entities.map(async (e) => {
-          const loaded = await e.load();
-          const generalization = await describeGeneralization(loaded);
-          const attributes = await Promise.all(
-            loaded.attributes.map(async (a) => {
-              const loadedAttr = await a.load();
-              const type = await loadedAttr.type.load();
-              return { name: loadedAttr.name, type: friendlyAttrTypeName(type.structureTypeName) };
-            })
-          );
-          return { name: loaded.name, ...generalization, attributes };
-        })
-      );
-
-      const associations = await Promise.all(
-        domainModel.associations.map(async (a) => {
-          const loaded = await a.load();
-          return {
-            name: loaded.name,
-            parent: loaded.parent.name,
-            child: loaded.child.name,
-            type: loaded.type.name,
-            owner: loaded.owner.name,
-          };
-        })
-      );
-
-      return json({ module: module_name, entities, associations });
+  server.registerTool(
+    "domain_model_read",
+    {
+      description:
+        "Read raw domain-model JSON for a module at optional JSON-pointer paths (thin passthrough to the local engine). " +
+        'Example paths: ["/entities/0", "/associations"].',
+      inputSchema: {
+        module_name: z.string(),
+        paths: z.array(z.string()).optional(),
+      },
+    },
+    safe(async ({ module_name, paths }) => {
+      const res = await pedRead(DM_TYPE, module_name, paths ?? ["/"]);
+      return { content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }] };
     })
   );
 }

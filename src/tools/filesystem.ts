@@ -1,88 +1,98 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import * as fs from "fs/promises";
-import * as path from "path";
-import { glob as globFn } from "glob";
-import { json, ok, safe } from "../mendix-client.js";
+import { callStudioProTool, safe } from "../mendix-client.js";
 
+/**
+ * File / skill tools.
+ *
+ * These proxy Studio Pro's local file domain tools. Unlike the previous cloud
+ * version (which touched the real OS filesystem), these operate on the *virtual*
+ * file domains the open project exposes (e.g. /jsactions, /themes) — consistent
+ * with editing the app model that is open in Studio Pro.
+ */
 export function registerFilesystemTools(server: McpServer) {
   server.registerTool(
     "glob",
     {
-      description: "Find files matching a glob pattern",
+      description:
+        "List files matching a glob pattern within the open project's file domains. " +
+        "The pattern MUST start with a registered root path (e.g. '/themes/*.scss', '/jsactions/**/*.js').",
       inputSchema: {
         pattern: z.string(),
-        cwd: z.string().optional().default("."),
       },
     },
-    safe(async ({ pattern, cwd }) => {
-      const files = await globFn(pattern, { cwd, absolute: true });
-      return json(files);
-    })
+    safe(async ({ pattern }) => callStudioProTool("glob", { pattern }))
   );
 
   server.registerTool(
     "read_file",
     {
-      description: "Read a file's contents",
+      description:
+        "Read the content of a file at a virtual path in the open project (use glob to discover paths). " +
+        "Optionally limit to a 1-based inclusive line range.",
       inputSchema: {
-        file_path: z.string(),
+        path: z.string().describe("Full virtual path as returned by glob, e.g. '/themes/mytheme/main.scss'"),
+        startLine: z.number().optional(),
+        endLine: z.number().optional(),
       },
     },
-    safe(async ({ file_path }) => {
-      const content = await fs.readFile(file_path, "utf-8");
-      return ok(content);
-    })
+    safe(async ({ path, startLine, endLine }) =>
+      callStudioProTool("read_file", {
+        path,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+      })
+    )
   );
 
   server.registerTool(
     "write_file",
     {
-      description: "Write or overwrite a file",
+      description:
+        "Create or update a file at a virtual path in the open project (only within writable file domains). " +
+        "Omit `span` to replace the whole file, or give a 1-based line range to replace just that range.",
       inputSchema: {
-        file_path: z.string(),
-        content: z.string(),
-        create_dirs: z.boolean().optional().default(true),
+        path: z.string(),
+        newContent: z.string(),
+        span: z
+          .object({ startLine: z.number().optional(), endLine: z.number().optional() })
+          .optional(),
       },
     },
-    safe(async ({ file_path, content, create_dirs }) => {
-      if (create_dirs) await fs.mkdir(path.dirname(file_path), { recursive: true });
-      await fs.writeFile(file_path, content, "utf-8");
-      return ok(`Written: ${file_path}`);
-    })
+    safe(async ({ path, newContent, span }) =>
+      callStudioProTool("write_file", { path, newContent, ...(span ? { span } : {}) })
+    )
   );
 
   server.registerTool(
     "read_skill",
     {
-      description: "Read a skill/snippet from the skills library",
+      description:
+        "Load one or more Mendix authoring skills (domain-specific instructions) from the local engine. " +
+        "Pass skillName only for the main content, or add resourcePath to load a referenced resource. " +
+        'Example: read_skill({ skills: [{ skillName: "microflow-common" }] }).',
       inputSchema: {
-        skill_name: z.string(),
-        skills_dir: z.string().optional().default("./skills"),
+        skills: z
+          .array(z.object({ skillName: z.string(), resourcePath: z.string().optional() }))
+          .min(1),
       },
     },
-    safe(async ({ skill_name, skills_dir }) => {
-      const p = path.join(skills_dir, `${skill_name}.md`);
-      const content = await fs.readFile(p, "utf-8");
-      return ok(content);
-    })
+    safe(async ({ skills }) => callStudioProTool("read_skill", { skills }))
   );
 
   server.registerTool(
     "web_fetch",
     {
-      description: "Fetch content from a URL",
+      description:
+        "Fetch content from an HTTPS URL (HTML is converted to markdown). Intended for reading/analyzing " +
+        "web content, not for calling APIs or submitting forms.",
       inputSchema: {
         url: z.string().url(),
-        method: z.enum(["GET", "POST"]).optional().default("GET"),
-        body: z.string().optional(),
-        headers: z.record(z.string(), z.string()).optional(),
+        timeout: z.number().int().min(1).max(60).optional(),
       },
     },
-    safe(async ({ url, method, body, headers }) => {
-      const res = await fetch(url, { method, body, headers });
-      const text = await res.text();
-      return ok(text);
-    })
+    safe(async ({ url, timeout }) =>
+      callStudioProTool("web_fetch", { url, ...(timeout !== undefined ? { timeout } : {}) })
+    )
   );
 }
